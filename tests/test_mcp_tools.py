@@ -1939,7 +1939,7 @@ async def test_run_mcp_session_returns_result_when_cleanup_connection_is_closed(
 
 
 @pytest.mark.asyncio
-async def test_multi_mcp_executor_wraps_call_tool_failure_with_remote_tool_context(
+async def test_multi_mcp_executor_hides_transport_details_from_call_tool_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kafka_a2a import mcp_tools
@@ -1981,11 +1981,11 @@ async def test_multi_mcp_executor_wraps_call_tool_failure_with_remote_tool_conte
         )
     )
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"exposed tool 'product.search' -> remote tool 'search'",
-    ):
+    with pytest.raises(RuntimeError, match=r"products service could not complete tool 'product.search'") as error:
         await executor.call_tool(name="product.search", arguments={"query": "milk"}, ctx=ToolContext())
+
+    assert "products-mcp:8000" not in str(error.value)
+    assert "remote call blew up" not in str(error.value)
 
 
 @pytest.mark.asyncio
@@ -2066,10 +2066,11 @@ async def test_multi_mcp_executor_never_retries_write_operation(monkeypatch: pyt
         )
     )
 
-    with pytest.raises(RuntimeError, match="remote tool 'reserve_stock'.*gateway timeout"):
+    with pytest.raises(RuntimeError, match=r"inventory service could not complete tool 'inventory\.reserve_stock'") as error:
         await executor.call_tool(name="inventory.reserve_stock", arguments={"sku": "A-1"}, ctx=ToolContext())
 
     assert attempts == ["reserve_stock"]
+    assert "gateway timeout" not in str(error.value)
 
 
 @pytest.mark.asyncio
