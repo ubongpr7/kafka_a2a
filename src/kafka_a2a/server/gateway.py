@@ -96,6 +96,28 @@ def _parse_bool_env(name: str, default: bool = False) -> bool:
     return default
 
 
+_DEFAULT_CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"]
+_DEFAULT_CORS_ALLOW_HEADERS = [
+    "Accept",
+    "Authorization",
+    "Content-Type",
+    "Idempotency-Key",
+    "X-Requested-With",
+    "X-Profile-ID",
+    "X-Company-Code",
+    "X-Device-ID",
+    "X-Intera-Authorization-Context",
+    "X-Intera-Frontend-Origin",
+    "X-KA2A-Runtime-Token",
+]
+
+
+def _merge_csv_defaults(name: str, defaults: list[str]) -> list[str]:
+    """Keep required browser headers enabled when an env file is incomplete."""
+    configured = _parse_csv_env(name)
+    return list(dict.fromkeys([*defaults, *configured]))
+
+
 def create_gateway_app(config: GatewayConfig):
     FastAPI = _require_fastapi()
     from fastapi import File, Form, HTTPException, Query, Request, UploadFile
@@ -175,18 +197,8 @@ def create_gateway_app(config: GatewayConfig):
         allow_origins=_parse_csv_env("KA2A_CORS_ALLOW_ORIGINS"),
         allow_origin_regex=os.environ.get("KA2A_CORS_ALLOW_ORIGIN_REGEX", _DEFAULT_CORS_ALLOW_ORIGIN_REGEX),
         allow_credentials=_parse_bool_env("KA2A_CORS_ALLOW_CREDENTIALS", default=False),
-        allow_methods=_parse_csv_env("KA2A_CORS_ALLOW_METHODS") or ["GET", "POST", "OPTIONS"],
-        allow_headers=_parse_csv_env("KA2A_CORS_ALLOW_HEADERS")
-        or [
-            "Authorization",
-            "Content-Type",
-            "X-Requested-With",
-            "X-Profile-ID",
-            "X-Company-Code",
-            "X-Device-ID",
-            "X-Intera-Authorization-Context",
-            "X-Intera-Frontend-Origin",
-        ],
+        allow_methods=_merge_csv_defaults("KA2A_CORS_ALLOW_METHODS", _DEFAULT_CORS_ALLOW_METHODS),
+        allow_headers=_merge_csv_defaults("KA2A_CORS_ALLOW_HEADERS", _DEFAULT_CORS_ALLOW_HEADERS),
     )
     class ChatRequest(Ka2aModel):
         text: str
