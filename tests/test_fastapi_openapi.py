@@ -148,3 +148,16 @@ def test_gateway_cors_credentials_can_be_disabled_from_env(monkeypatch: pytest.M
     app = create_gateway_app(GatewayConfig(bootstrap_servers="localhost:9092", default_agent="host"))
     cors_middleware = next(middleware for middleware in app.user_middleware if middleware.cls is CORSMiddleware)
     assert cors_middleware.kwargs["allow_credentials"] is False
+
+
+def test_gateway_cors_keeps_required_headers_when_env_is_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KA2A_CORS_ALLOW_ORIGINS", "https://www.interaims.com")
+    monkeypatch.setenv("KA2A_CORS_ALLOW_HEADERS", "Authorization,Content-Type")
+    app = create_gateway_app(GatewayConfig(bootstrap_servers="localhost:9092", default_agent="host"))
+
+    cors_middleware = next(middleware for middleware in app.user_middleware if middleware.cls is CORSMiddleware)
+    allowed_headers = {header.lower() for header in cors_middleware.kwargs["allow_headers"]}
+
+    assert "x-intera-frontend-origin" in allowed_headers
+    assert "x-intera-authorization-context" in allowed_headers
+    assert "idempotency-key" in allowed_headers

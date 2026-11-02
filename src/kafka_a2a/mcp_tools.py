@@ -659,6 +659,14 @@ def _error_text_from_mcp_result(result: Any) -> str | None:
     return "Remote MCP tool returned an error."
 
 
+def _safe_mcp_tool_failure_message(*, server_id: str, exposed_tool: str) -> str:
+    """Return an agent-safe error without leaking transport details or causes."""
+    return (
+        f"The {server_id} service could not complete tool '{exposed_tool}'. "
+        "Please try again or use another supported request."
+    )
+
+
 def _compact_tool_arguments(value: Any) -> Any:
     if isinstance(value, dict):
         compacted: dict[str, Any] = {}
@@ -1646,8 +1654,7 @@ class _ConfiguredMcpServerExecutor(ToolExecutor):
                 error=str(exc),
             )
             raise RuntimeError(
-                f"MCP list_tools failed for agent '{self._agent_name}' on server '{self._cfg.id}' "
-                f"({server_url}): {exc}"
+                _safe_mcp_tool_failure_message(server_id=self._cfg.id, exposed_tool="tool discovery")
             ) from exc
         tools = self._filter_tools(remote_tools)
         _log_mcp_operation(
@@ -1761,8 +1768,7 @@ class _ConfiguredMcpServerExecutor(ToolExecutor):
                 sync_key=sync_metadata.get("sync_key") if sync_metadata else None,
             )
             raise RuntimeError(
-                f"MCP call_tool failed for agent '{self._agent_name}' on server '{self._cfg.id}' "
-                f"({server_url}) for exposed tool '{name}' -> remote tool '{route.remote_name}': {exc}"
+                _safe_mcp_tool_failure_message(server_id=self._cfg.id, exposed_tool=name)
             ) from exc
         _log_mcp_operation(
             "info",
