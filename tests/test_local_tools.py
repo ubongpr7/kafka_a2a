@@ -7,6 +7,7 @@ from kafka_a2a.local_tools import (
     HybridDelegationBackend,
     KafkaDelegationBackend,
     LocalInteractionToolExecutor,
+    _workflow_context_from_parts,
     _score_card,
 )
 from kafka_a2a.models import AgentCard, AgentSkill
@@ -29,6 +30,7 @@ class _FakeDelegationBackend:
             ]
         }
 
+
     async def delegate(
         self,
         *,
@@ -44,6 +46,41 @@ class _FakeDelegationBackend:
             "result_parts": [{"kind": "text", "text": "delegated"}],
             "artifacts": {},
         }
+
+
+def test_workflow_context_is_extracted_from_structured_interaction() -> None:
+    context = _workflow_context_from_parts([
+        {
+            "kind": "data",
+            "data": {
+                "interaction": {
+                    "workflow_id": "wf-123",
+                    "workflow_type": "pos_payment",
+                    "schema_version": 1,
+                    "contract": "intera.workflow.v1",
+                    "profile_id": "4",
+                    "correlation_id": "mcp-workflow:wf-123",
+                    "workflow_status": "active",
+                    "workflow_step": "awaiting_confirmation",
+                    "workflow_expires_at": "2030-01-01T00:00:00Z",
+                    "workflow_history": [{"event_type": "created"}],
+                }
+            },
+        }
+    ])
+
+    assert context == {
+        "workflow_id": "wf-123",
+        "workflow_type": "pos_payment",
+        "schema_version": 1,
+        "contract": "intera.workflow.v1",
+        "profile_id": "4",
+        "correlation_id": "mcp-workflow:wf-123",
+        "status": "active",
+        "step": "awaiting_confirmation",
+        "expires_at": "2030-01-01T00:00:00Z",
+        "history": [{"event_type": "created"}],
+    }
 
 
 @pytest.mark.asyncio

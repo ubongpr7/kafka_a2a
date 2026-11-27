@@ -19,6 +19,51 @@ class ToolSpec:
     name: str
     description: str = ""
     input_schema: dict[str, Any] | None = None
+    capability: dict[str, Any] | None = None
+
+
+def capability_metadata(name: str) -> dict[str, Any]:
+    """Classify a tool so planners can distinguish reads from governed writes.
+
+    Read prefixes take precedence over the word ``workflow``.  This matters
+    for status/preview/validation endpoints such as
+    ``get_product_media_workflow_status``: they inspect a workflow but do not
+    mutate it and must not be presented to an agent as a write.
+    """
+    operation = str(name or "").rsplit(".", 1)[-1].strip().lower()
+    read_prefixes = (
+        "get_", "list_", "search_", "find_", "preview_", "check_", "validate_",
+    )
+    workflow = "workflow" in operation
+    mutation_prefixes = (
+        "create_", "update_", "delete_", "assign_", "toggle_", "add_", "remove_", "set_", "import_",
+        "approve_", "reject_", "trigger_", "bulk_", "auto_", "resend_", "complete_", "cancel_",
+        "open_", "close_", "hold_", "retrieve_", "request_", "release_", "fulfill_", "ship_",
+        "dispatch_", "receive_", "issue_", "reserve_", "mark_", "end_", "process_", "adjust_",
+        "transfer_",
+    )
+    if operation.startswith(read_prefixes):
+        operation_kind = "read"
+        risk_tier = "read_only"
+        requires_confirmation = False
+    elif workflow:
+        operation_kind = "workflow"
+        risk_tier = "write_with_confirmation"
+        requires_confirmation = True
+    elif operation.startswith(mutation_prefixes):
+        operation_kind = "mutation"
+        risk_tier = "write"
+        requires_confirmation = True
+    else:
+        operation_kind = "read"
+        risk_tier = "read_only"
+        requires_confirmation = False
+    return {
+        "operation_kind": operation_kind,
+        "risk_tier": risk_tier,
+        "requires_confirmation": requires_confirmation,
+        "governed": operation_kind == "workflow",
+    }
 
 
 @dataclass(slots=True)

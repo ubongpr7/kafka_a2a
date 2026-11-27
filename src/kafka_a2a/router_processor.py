@@ -61,6 +61,32 @@ def _parse_bool(value: str | None, *, default: bool = False) -> bool:
     return default
 
 
+def _workflow_context_from_parts(parts: list[Any]) -> dict[str, Any] | None:
+    """Promote resumable workflow metadata to a first-class router artifact."""
+    for part in parts:
+        if not isinstance(part, DataPart) or not isinstance(part.data, dict):
+            continue
+        data = part.data
+        interaction = data.get("interaction") if isinstance(data.get("interaction"), dict) else {}
+        candidate = interaction if interaction.get("workflow_id") else data
+        workflow_id = str(candidate.get("workflow_id") or "").strip()
+        if not workflow_id:
+            continue
+        return {
+            "workflow_id": workflow_id,
+            "workflow_type": candidate.get("workflow_type") or data.get("workflow_type"),
+            "schema_version": candidate.get("schema_version") or data.get("schema_version"),
+            "contract": candidate.get("contract") or data.get("contract"),
+            "profile_id": candidate.get("profile_id") or data.get("profile_id"),
+            "correlation_id": candidate.get("correlation_id") or data.get("correlation_id"),
+            "status": candidate.get("workflow_status") or data.get("status"),
+            "step": candidate.get("workflow_step") or data.get("step"),
+            "expires_at": candidate.get("workflow_expires_at") or data.get("expires_at"),
+            "history": candidate.get("workflow_history") or data.get("history") or [],
+        }
+    return None
+
+
 def _card_summary(card: AgentCard) -> dict[str, object]:
     return {
         "name": card_public_slug(card),
@@ -427,6 +453,9 @@ def make_router_processor_from_env() -> TaskProcessor:
 
         if delegated_task_id:
             yield Artifact(name="delegation", parts=[DataPart(data={"agent": selected, "taskId": delegated_task_id})])
+        workflow_context = _workflow_context_from_parts(parts)
+        if workflow_context is not None:
+            yield Artifact(name="workflow", parts=[DataPart(data=workflow_context)])
         for name, parts2 in child_artifacts.items():
             yield Artifact(name=f"{selected}.{name}", parts=parts2)
         yield Artifact(name="result", parts=parts)

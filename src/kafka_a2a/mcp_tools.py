@@ -14,7 +14,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from kafka_a2a.tools import ToolContext, ToolExecutor, ToolSpec
+from kafka_a2a.execution_trace import emit_execution_trace
+from kafka_a2a.tools import ToolContext, ToolExecutor, ToolSpec, capability_metadata
 
 
 logger = logging.getLogger("kafka_a2a.mcp_tools")
@@ -368,13 +369,16 @@ class McpAgentConfigFile(_McpToolsModel):
         name = _strip(agent_name)
         if name and name in self.agents:
             shared_servers = {server.id: server for server in [*self.servers, *self.shared_servers]}
-            return McpAgentConfig(
+            resolved = McpAgentConfig(
                 servers=[
                     server.resolve(shared_servers=shared_servers)
                     for server in self.agents[name].servers
                 ]
             )
-        return McpAgentConfig(
+            if name.lower() == "agent_safe":
+                self._validate_safe_profile(resolved)
+            return resolved
+        resolved = McpAgentConfig(
             servers=[
                 McpAgentServerConfig(
                     id=server.id,
@@ -390,6 +394,24 @@ class McpAgentConfigFile(_McpToolsModel):
                 for server in self.servers
             ]
         )
+        if name and name.lower() == "agent_safe":
+            self._validate_safe_profile(resolved)
+        return resolved
+
+    @staticmethod
+    def _validate_safe_profile(config: McpAgentConfig) -> None:
+        """Enforce the safe-profile policy at runtime, not only in CI."""
+        violations: list[str] = []
+        for server in config.servers:
+            for tool in server.tools or []:
+                metadata = capability_metadata(tool)
+                if metadata["operation_kind"] not in {"read", "workflow"}:
+                    violations.append(f"{server.id}.{tool}")
+        if violations:
+            raise ValueError(
+                "agent_safe contains ungoverned direct mutations: "
+                + ", ".join(sorted(violations))
+            )
 
 
 @dataclass(slots=True)
@@ -486,9 +508,15 @@ class _ConfiguredToolSpec:
     remote_name: str
     description: str = ""
     input_schema: dict[str, Any] | None = None
+    capability: dict[str, Any] | None = None
 
     def to_tool_spec(self) -> ToolSpec:
-        return ToolSpec(name=self.exposed_name, description=self.description, input_schema=self.input_schema)
+        return ToolSpec(
+            name=self.exposed_name,
+            description=self.description,
+            input_schema=self.input_schema,
+            capability=dict(self.capability or capability_metadata(self.exposed_name)),
+        )
 
 
 def _is_destructive_mcp_tool_name(name: str) -> bool:
@@ -1369,7 +1397,15 @@ class McpHttpToolExecutor(ToolExecutor):
                 return list(tools)
 
         remote_tools = await _list_remote_tools(server_url=server_url, headers=headers, timeout_s=self._cfg.timeout_s)
-        tools = [ToolSpec(name=item.name, description=item.description, input_schema=item.input_schema) for item in remote_tools]
+        tools = [
+            ToolSpec(
+                name=item.name,
+                description=item.description,
+                input_schema=item.input_schema,
+                capability=capability_metadata(item.name),
+            )
+            for item in remote_tools
+        ]
         self._cache[cache_key] = (now, list(tools))
         return tools
 
@@ -1378,13 +1414,44 @@ class McpHttpToolExecutor(ToolExecutor):
         if not server_url:
             raise RuntimeError("MCP server URL is not configured (set KA2A_MCP_SERVER_URL or ka2a.mcp.serverUrl).")
         headers = self._resolve_headers(ctx=ctx)
-        return await _call_remote_tool(
-            server_url=server_url,
-            headers=headers,
-            timeout_s=self._cfg.timeout_s,
-            name=name,
-            arguments=arguments or {},
+        started = time.monotonic()
+        emit_execution_trace(
+            event="mcp_tool_started",
+            agent="mcp_http",
+            task_id=None,
+            context_id=None,
+            metadata=ctx.metadata,
+            fields={"tool": name, "operation_kind": capability_metadata(name)["operation_kind"]},
         )
+        try:
+            result = await _call_remote_tool(
+                server_url=server_url,
+                headers=headers,
+                timeout_s=self._cfg.timeout_s,
+                name=name,
+                arguments=arguments or {},
+            )
+        except Exception:
+            emit_execution_trace(
+                event="mcp_tool_finished",
+                agent="mcp_http",
+                task_id=None,
+                context_id=None,
+                metadata=ctx.metadata,
+                outcome="error",
+                fields={"tool": name, "latency_ms": round((time.monotonic() - started) * 1000, 3)},
+            )
+            raise
+        emit_execution_trace(
+            event="mcp_tool_finished",
+            agent="mcp_http",
+            task_id=None,
+            context_id=None,
+            metadata=ctx.metadata,
+            outcome="completed",
+            fields={"tool": name, "latency_ms": round((time.monotonic() - started) * 1000, 3)},
+        )
+        return result
 
 
 class _ConfiguredMcpServerExecutor(ToolExecutor):
@@ -1601,6 +1668,12 @@ class _ConfiguredMcpServerExecutor(ToolExecutor):
                     remote_name=item.name,
                     description=item.description,
                     input_schema=item.input_schema,
+                    capability={
+                        **capability_metadata(exposed_name),
+                        "service": self._cfg.id,
+                        "exposure": "agent_safe" if self._agent_name == "agent_safe" else "full",
+                        "governed": capability_metadata(exposed_name)["operation_kind"] == "workflow",
+                    },
                 )
             )
         return out
@@ -1745,6 +1818,19 @@ class _ConfiguredMcpServerExecutor(ToolExecutor):
             stock_location_ids=sync_metadata.get("stock_location_ids") if sync_metadata else None,
             entity_ids=sync_metadata.get("entity_ids")[:8] if sync_metadata else None,
         )
+        started = time.monotonic()
+        emit_execution_trace(
+            event="mcp_tool_started",
+            agent=self._agent_name,
+            task_id=None,
+            context_id=None,
+            metadata=ctx.metadata,
+            fields={
+                "server": self._cfg.id,
+                "tool": name,
+                "operation_kind": capability_metadata(name)["operation_kind"],
+            },
+        )
         try:
             result = await self._call_tool_with_read_recovery(
                 server_url=server_url,
@@ -1754,6 +1840,19 @@ class _ConfiguredMcpServerExecutor(ToolExecutor):
                 argument_keys=argument_keys,
             )
         except Exception as exc:
+            emit_execution_trace(
+                event="mcp_tool_finished",
+                agent=self._agent_name,
+                task_id=None,
+                context_id=None,
+                metadata=ctx.metadata,
+                outcome="error",
+                fields={
+                    "server": self._cfg.id,
+                    "tool": name,
+                    "latency_ms": round((time.monotonic() - started) * 1000, 3),
+                },
+            )
             _log_mcp_operation(
                 "warning",
                 "call_tool_failed",
@@ -1770,6 +1869,19 @@ class _ConfiguredMcpServerExecutor(ToolExecutor):
             raise RuntimeError(
                 _safe_mcp_tool_failure_message(server_id=self._cfg.id, exposed_tool=name)
             ) from exc
+        emit_execution_trace(
+            event="mcp_tool_finished",
+            agent=self._agent_name,
+            task_id=None,
+            context_id=None,
+            metadata=ctx.metadata,
+            outcome="completed",
+            fields={
+                "server": self._cfg.id,
+                "tool": name,
+                "latency_ms": round((time.monotonic() - started) * 1000, 3),
+            },
+        )
         _log_mcp_operation(
             "info",
             "call_tool_success",

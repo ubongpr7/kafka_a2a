@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
+import asyncio
 import json
 from datetime import datetime, timezone
 
@@ -39,6 +40,8 @@ from kafka_a2a.langgraph_processor import (
     _compact_business_review_reorder_payload,
     _compact_business_review_stock_risk_payload,
     _business_review_specialist_domain,
+    _parallel_business_review_delegations,
+    _business_review_sections_from_parallel_results,
     _classify_failed_operation,
     _coerce_delegated_response,
     _created_result_ref,
@@ -53,11 +56,17 @@ from kafka_a2a.langgraph_processor import (
     _host_named_insight_payload,
     _host_named_insight_from_text,
     _host_orchestration_compose_final_payload,
+    _host_orchestration_attempt_history,
+    _host_orchestration_replan,
+    _host_orchestration_section_map,
     _latest_host_clarification_merge,
     _latest_host_clarification_target,
     _latest_insight_follow_up_answer,
     _latest_repeated_question_response_parts,
     _inventory_procurement_named_insight_from_text,
+    _governed_inventory_workflow_request,
+    _governed_pos_workflow_request,
+    _pos_admin_action_from_text,
     _host_orchestration_plan,
     _infer_domain_agent_name,
     _onboarding_creation_request,
@@ -140,6 +149,8 @@ def test_render_tool_prompt_block_discourages_tool_calls_for_plain_conversation(
     assert "For greetings or small talk, answer normally in plain text." in prompt
     assert "If the user asks what you can do, what help is available, or wants a list of options to choose from, prefer an interaction tool such as create_multiple_choice." in prompt
     assert 'Never output bare tool names or pseudo-tool JSON such as {"kind":"list_available_agents"}' in prompt
+    assert "Treat workflow_id, workflow_type, workflow_step, expiry, history, and confirmation_token as durable state." in prompt
+    assert "retry only the identifiers explicitly provided by the workflow" in prompt
 
 
 def test_is_simple_greeting_query_matches_plain_greetings() -> None:
@@ -158,6 +169,105 @@ def test_explicit_workflow_cancellation_is_detected_before_domain_routing() -> N
     assert _is_explicit_workflow_cancellation("Stop the current workflow")
     assert _is_explicit_workflow_cancellation("Never mind")
     assert not _is_explicit_workflow_cancellation("What should I reorder this week?")
+
+
+def test_governed_inventory_workflow_request_translates_purchase_order_form() -> None:
+    result = _governed_inventory_workflow_request(
+        action="add_purchase_order_line_item",
+        form_data={
+            "purchase_order_id": "po-1",
+            "inventory_item_id": "item-1",
+            "quantity": "20",
+            "unit_price": "15000",
+            "description": "Opening buy",
+        },
+        tool_names={
+            "inventory.start_purchase_order_line_item_workflow",
+            "inventory.confirm_purchase_order_line_item_workflow",
+        },
+    )
+
+    assert result == (
+        "inventory.start_purchase_order_line_item_workflow",
+        "inventory.confirm_purchase_order_line_item_workflow",
+        {
+            "purchase_order_id": "po-1",
+            "payload": {
+                "inventory_item_id": "item-1",
+                "quantity": "20",
+                "unit_price": "15000",
+                "description": "Opening buy",
+            },
+        },
+    )
+
+
+def test_governed_inventory_workflow_request_is_not_used_without_both_tools() -> None:
+    assert _governed_inventory_workflow_request(
+        action="adjust_inventory_item_stock",
+        form_data={"inventory_item_id": "item-1", "quantity": "2", "adjustment_type": "add"},
+        tool_names={"inventory.start_inventory_adjustment_workflow"},
+    ) is None
+
+
+def test_governed_pos_workflow_request_translates_payment_form() -> None:
+    result = _governed_pos_workflow_request(
+        action="process_pos_payment",
+        form_data={
+            "order_id": "order-1",
+            "amount": "25000",
+            "payment_method": "card",
+            "reference": "POS-42",
+        },
+        tool_names={
+            "pos.start_pos_payment_workflow",
+            "pos.confirm_pos_payment_workflow",
+        },
+    )
+
+    assert result == (
+        "pos.start_pos_payment_workflow",
+        "pos.confirm_pos_payment_workflow",
+        {
+            "order_id": "order-1",
+            "payload": {
+                "amount": "25000",
+                "payment_method": "card",
+                "reference": "POS-42",
+            },
+        },
+    )
+
+
+def test_governed_pos_workflow_request_translates_order_edit_form() -> None:
+    result = _governed_pos_workflow_request(
+        action="edit_pos_order",
+        form_data={"order_id": "order-1", "edit_action": "add_item", "item_id": "item-7", "quantity": "2"},
+        tool_names={"pos.start_pos_order_edit_workflow", "pos.confirm_pos_order_edit_workflow"},
+    )
+
+    assert result == (
+        "pos.start_pos_order_edit_workflow",
+        "pos.confirm_pos_order_edit_workflow",
+        {
+            "order_id": "order-1",
+            "action": "add_item",
+            "payload": {"item_id": "item-7", "quantity": "2"},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "action"),
+    [
+        ("Cancel order ORD-42", "cancel_pos_order"),
+        ("Reserve stock for order ORD-42", "pos_inventory_action"),
+        ("Fulfill order inventory for ORD-42", "pos_inventory_action"),
+        ("Add item to order ORD-42", "edit_pos_order"),
+    ],
+)
+def test_pos_admin_routes_mutations_to_governed_workflow_actions(query: str, action: str) -> None:
+    assert _pos_admin_action_from_text(query) == action
 
 
 def test_anti_theft_demo_query_is_explicitly_identified_as_unreleased() -> None:
@@ -3028,6 +3138,172 @@ def test_host_orchestration_plan_builds_cross_domain_business_review_flow() -> N
     assert "users" not in plan
 
 
+@pytest.mark.asyncio
+async def test_parallel_business_review_delegations_run_concurrently_and_preserve_plan_order() -> None:
+    active = 0
+    max_active = 0
+
+    class FakeExecutor:
+        async def call_tool(self, *, name, arguments, ctx):
+            nonlocal active, max_active
+            assert name == "delegate_to_agent"
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            agent = arguments["agent_name"]
+            return {
+                "selected_agent": f"{agent}_admin" if agent == "pos" else f"{agent}_visibility" if agent == "inventory" else "product_discovery",
+                "delegated_task_id": f"task-{agent}",
+                "response_text": f"{agent} result",
+                "result_parts": [],
+                "artifacts": {},
+                "status_updates": [{"state": "completed", "final": True}],
+            }
+
+    results = await _parallel_business_review_delegations(
+        original_request="Analyze my business performance for the last quarter",
+        orchestration_plan=["pos", "inventory", "product"],
+        tool_executor=FakeExecutor(),
+        tool_ctx=None,
+    )
+
+    assert max_active == 3
+    assert [item["agent_name"] for item in results] == ["pos", "inventory", "product"]
+    assert [item["response"]["delegated_task_id"] for item in results] == ["task-pos", "task-inventory", "task-product"]
+
+
+def test_parallel_business_review_sections_preserve_successes_and_mark_failures() -> None:
+    sections, failed = _business_review_sections_from_parallel_results([
+        {
+            "agent_name": "pos",
+            "response": {
+                "delegated_agent": "pos_admin",
+                "delegated_final_state": TaskState.completed,
+                "response_text": "POS result",
+                "response_parts": [DataPart(data={
+                    "kind": "insight_response",
+                    "summary": "POS review is ready.",
+                    "widgets": [{"type": "metric_grid", "data": [{"label": "Sales", "value": 10}]}],
+                    "data_sources": [{"service": "pos", "endpoint": "sales_summary"}],
+                    "review_coverage": {"status": "complete", "sources_attempted": 1, "sources_available": 1},
+                })],
+                "child_artifacts": {},
+            },
+        },
+        {"agent_name": "inventory", "error": "Inventory specialist unavailable"},
+    ])
+
+    assert [item["agent_name"] for item in sections] == ["pos_admin", "inventory"]
+    assert failed == ["inventory"]
+    assert sections[1]["payload"]["review_coverage"]["status"] == "unavailable"
+
+
+def test_business_review_reflection_downgrades_missing_evidence_to_retryable() -> None:
+    sections, failed = _business_review_sections_from_parallel_results([
+        {
+            "agent_name": "product",
+            "response": {
+                "delegated_agent": "product_discovery",
+                "delegated_final_state": TaskState.completed,
+                "response_text": "The product specialist finished.",
+                "response_parts": [DataPart(data={
+                    "kind": "insight_response",
+                    "summary": "The product specialist finished.",
+                    "widgets": [],
+                    "data_sources": [],
+                    "review_coverage": {"status": "complete", "sources_attempted": 1, "sources_available": 1},
+                })],
+                "child_artifacts": {},
+            },
+        },
+    ])
+
+    assert failed == ["product"]
+    assert sections[0]["payload"]["review_coverage"]["status"] == "unavailable"
+    assert sections[0]["reflection"]["status"] == "downgraded"
+
+
+def test_business_review_reflection_rejects_contradictory_source_counts() -> None:
+    sections, failed = _business_review_sections_from_parallel_results([
+        {
+            "agent_name": "inventory",
+            "response": {
+                "delegated_agent": "inventory_visibility",
+                "delegated_final_state": TaskState.completed,
+                "response_text": "Inventory review.",
+                "response_parts": [DataPart(data={
+                    "kind": "insight_response",
+                    "summary": "Inventory review is ready.",
+                    "widgets": [{"type": "metric_grid", "data": [{"label": "Items", "value": 3}]}],
+                    "data_sources": [{"service": "inventory", "endpoint": "stock_risk"}],
+                    "review_coverage": {"status": "complete", "sources_attempted": 1, "sources_available": 2},
+                })],
+                "child_artifacts": {},
+            },
+        },
+    ])
+
+    assert failed == ["inventory"]
+    assert sections[0]["payload"]["review_coverage"]["status"] == "unavailable"
+    assert any("more available sources" in warning for warning in sections[0]["payload"]["warnings"])
+
+
+def test_host_orchestration_attempt_history_is_bounded_and_preserves_recovery_outcome() -> None:
+    previous = {
+        "attempt_history": [{"attempt": index, "status": "partial"} for index in range(1, 9)]
+    }
+
+    history = _host_orchestration_attempt_history(
+        previous,
+        plan=["pos", "inventory"],
+        completed_agents=["pos"],
+        failed_agents=["inventory"],
+    )
+
+    assert len(history) == 8
+    assert history[0]["attempt"] == 2
+    assert history[-1] == {
+        "attempt": 9,
+        "planned_agents": ["pos", "inventory"],
+        "completed_agents": ["pos"],
+        "failed_agents": ["inventory"],
+        "status": "partial",
+    }
+
+
+def test_host_orchestration_replan_skips_specialists_that_are_no_longer_available() -> None:
+    retry_plan, skipped, history = _host_orchestration_replan(
+        {"plan": ["pos", "inventory", "product"], "replan_history": []},
+        remaining_agents=["inventory", "product"],
+        available_names={"inventory"},
+    )
+
+    assert retry_plan == ["inventory"]
+    assert skipped == ["product"]
+    assert history == [{
+        "revision": 1,
+        "reason": "retry_missing",
+        "previous_plan": ["pos", "inventory", "product"],
+        "retry_agents": ["inventory"],
+        "skipped_agents": ["product"],
+    }]
+
+
+def test_host_orchestration_section_map_merges_specialist_aliases_by_domain() -> None:
+    indexed = _host_orchestration_section_map([
+        {"agent_name": "pos_admin", "summary": "old sales"},
+        {"agent_name": "inventory_visibility", "summary": "stock"},
+    ])
+
+    assert indexed["pos"]["summary"] == "old sales"
+    assert indexed["inventory"]["summary"] == "stock"
+    assert _host_orchestration_section_map(
+        [{"agent_name": "pos_admin", "summary": "old sales"}],
+        excluded_domains={"pos"},
+    ) == {}
+
+
 def test_delegated_business_review_is_intercepted_by_each_domain_before_llm_fallback() -> None:
     request = (
         "Continue the user's multi-domain business review.\n"
@@ -5686,6 +5962,122 @@ async def test_product_catalog_admin_explicit_product_import_reuses_structured_o
 
 
 @pytest.mark.asyncio
+async def test_product_catalog_admin_routes_create_through_governed_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "KA2A_TOOL_EXECUTOR",
+        "tests.fake_langgraph_components:build_fake_tool_executor_with_governed_product_admin",
+    )
+    monkeypatch.setenv("KA2A_CONTEXT_MEMORY_STORE", "memory")
+
+    processor = make_langgraph_chat_processor_from_env(agent_name="product_catalog_admin")
+    first_task = Task(
+        id="task-governed-product-admin-start",
+        context_id="ctx-governed-product-admin",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="Create a new product")]),
+        ),
+    )
+    first_message = Message(role=Role.user, parts=[TextPart(text="Create a new product")])
+    first_events = [event async for event in processor(first_task, first_message, None, None)]
+    first_result = next(event for event in first_events if isinstance(event, Artifact) and event.name == "result")
+    assert first_result.parts[0].data["interaction_type"] == "dynamic_form"
+
+    fake_langgraph_components.reset_fake_components()
+    form_task = Task(
+        id="task-governed-product-admin-form",
+        context_id="ctx-governed-product-admin",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(
+                role=Role.user,
+                parts=[TextPart(text='{"type":"dynamic_form_response","data":{"name":"Demo Product","description":"A test product"}}')],
+            ),
+        ),
+        history=[Message(role=Role.agent, parts=[DataPart(data=first_result.parts[0].data)])],
+    )
+    form_message = Message(
+        role=Role.user,
+        parts=[TextPart(text='{"type":"dynamic_form_response","data":{"name":"Demo Product","description":"A test product"}}')],
+    )
+    form_events = [event async for event in processor(form_task, form_message, None, None)]
+    form_result = next(event for event in form_events if isinstance(event, Artifact) and event.name == "result")
+    form_payload = form_result.parts[0].data
+
+    assert form_payload["interaction_type"] == "confirmation_request"
+    assert form_payload["workflow_id"] == "wf-governed-product-admin-1"
+    assert any(name == "product.start_product_creation_workflow" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+    assert all(name != "product.create_product" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+
+    fake_langgraph_components.reset_fake_components()
+    confirm_task = Task(
+        id="task-governed-product-admin-confirm",
+        context_id="ctx-governed-product-admin",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(
+                role=Role.user,
+                parts=[TextPart(text='{"type":"confirmation_response","confirmation_token":"product-admin-token-1"}')],
+            ),
+        ),
+        history=[Message(role=Role.agent, parts=[DataPart(data=form_payload)])],
+    )
+    confirm_message = Message(
+        role=Role.user,
+        parts=[TextPart(text='{"type":"confirmation_response","confirmation_token":"product-admin-token-1"}')],
+    )
+    confirm_events = [event async for event in processor(confirm_task, confirm_message, None, None)]
+    confirm_result = next(event for event in confirm_events if isinstance(event, Artifact) and event.name == "result")
+    assert confirm_result.parts[0].data["interaction_type"] == "workflow_result"
+    assert any(name == "product.confirm_product_creation_workflow" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+    assert all(name != "product.create_product" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+
+
+@pytest.mark.asyncio
+async def test_product_pricing_routes_rule_creation_through_governed_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "KA2A_TOOL_EXECUTOR",
+        "tests.fake_langgraph_components:build_fake_tool_executor_with_governed_product_admin",
+    )
+    monkeypatch.setenv("KA2A_CONTEXT_MEMORY_STORE", "memory")
+
+    processor = make_langgraph_chat_processor_from_env(agent_name="product_pricing")
+    first_task = Task(
+        id="task-governed-pricing-start",
+        context_id="ctx-governed-pricing",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="Create a pricing rule")]),
+        ),
+    )
+    first_message = Message(role=Role.user, parts=[TextPart(text="Create a pricing rule")])
+    first_events = [event async for event in processor(first_task, first_message, None, None)]
+    first_result = next(event for event in first_events if isinstance(event, Artifact) and event.name == "result")
+    assert first_result.parts[0].data["interaction_type"] == "dynamic_form"
+
+    fake_langgraph_components.reset_fake_components()
+    form_text = '{"type":"dynamic_form_response","data":{"name":"Weekend Promo","rule_type":"PROMO","discount_type":"PERCENTAGE","value":"10"}}'
+    form_task = Task(
+        id="task-governed-pricing-form",
+        context_id="ctx-governed-pricing",
+        status=TaskStatus(state=TaskState.submitted, message=Message(role=Role.user, parts=[TextPart(text=form_text)])),
+        history=[Message(role=Role.agent, parts=[DataPart(data=first_result.parts[0].data)])],
+    )
+    form_events = [event async for event in processor(form_task, Message(role=Role.user, parts=[TextPart(text=form_text)]), None, None)]
+    form_result = next(event for event in form_events if isinstance(event, Artifact) and event.name == "result")
+    form_payload = form_result.parts[0].data
+
+    assert form_payload["interaction_type"] == "confirmation_request"
+    assert form_payload["workflow_type"] == "pricing_rule_creation"
+    assert any(name == "product.start_pricing_rule_workflow" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+    assert all(name != "product.create_pricing_rule" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+
+
+@pytest.mark.asyncio
 async def test_inventory_setup_explicit_product_import_reuses_structured_onboarding_flow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5786,6 +6178,163 @@ async def test_namespaced_product_agent_category_scope_returns_category_widget(
 
     status_events = [event for event in events if isinstance(event, TaskStatus)]
     assert status_events[-1].state == TaskState.input_required
+
+
+@pytest.mark.asyncio
+async def test_product_import_prefers_governed_mcp_workflow_over_direct_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "KA2A_TOOL_EXECUTOR",
+        "tests.fake_langgraph_components:build_fake_tool_executor_with_governed_product_import",
+    )
+    monkeypatch.setenv("KA2A_CONTEXT_MEMORY_STORE", "memory")
+
+    processor = make_langgraph_chat_processor_from_env(agent_name="product")
+    first_task = Task(
+        id="task-governed-product-import-start",
+        context_id="ctx-governed-product-import",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="I want to import products")]),
+        ),
+        history=[Message(role=Role.user, parts=[TextPart(text="I want to import products")])],
+    )
+    first_message = Message(role=Role.user, parts=[TextPart(text="I want to import products")])
+
+    first_events = [event async for event in processor(first_task, first_message, None, None)]
+    first_result = next(event for event in first_events if isinstance(event, Artifact) and event.name == "result")
+    first_payload = first_result.parts[0].data
+
+    assert first_payload["interaction_type"] == "multiple_choice"
+    assert first_payload["workflow_id"] == "wf-governed-import-1"
+    assert fake_langgraph_components.FAKE_TOOL_CALLS == [
+        ("product.start_product_import_workflow", {}),
+    ]
+
+    fake_langgraph_components.reset_fake_components()
+    second_task = Task(
+        id="task-governed-product-import-continue",
+        context_id="ctx-governed-product-import",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(
+                role=Role.user,
+                parts=[TextPart(text='{"type":"multiple_choice_response","selected":"brand"}')],
+            ),
+        ),
+    )
+    second_message = Message(
+        role=Role.user,
+        parts=[TextPart(text='{"type":"multiple_choice_response","selected":"brand"}')],
+    )
+
+    second_events = [event async for event in processor(second_task, second_message, None, None)]
+    second_result = next(event for event in second_events if isinstance(event, Artifact) and event.name == "result")
+    second_payload = second_result.parts[0].data
+
+    assert second_payload["interaction_type"] == "searchable_selection"
+    assert second_payload["workflow_id"] == "wf-governed-import-1"
+    assert fake_langgraph_components.FAKE_TOOL_CALLS == [
+        (
+            "product.continue_product_import_workflow",
+            {
+                "workflow_id": "wf-governed-import-1",
+                "response": {"type": "multiple_choice_response", "selected": "brand"},
+            },
+        ),
+    ]
+    assert all(name != "product.import_global_catalog_products" for name, _ in fake_langgraph_components.FAKE_TOOL_CALLS)
+
+
+@pytest.mark.asyncio
+async def test_governed_product_import_status_request_resumes_by_workflow_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "KA2A_TOOL_EXECUTOR",
+        "tests.fake_langgraph_components:build_fake_tool_executor_with_governed_product_import",
+    )
+    monkeypatch.setenv("KA2A_CONTEXT_MEMORY_STORE", "memory")
+
+    processor = make_langgraph_chat_processor_from_env(agent_name="product")
+    start_task = Task(
+        id="task-governed-product-import-status-start",
+        context_id="ctx-governed-product-import-status",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="I want to import products")]),
+        ),
+        history=[Message(role=Role.user, parts=[TextPart(text="I want to import products")])],
+    )
+    start_message = Message(role=Role.user, parts=[TextPart(text="I want to import products")])
+    _ = [event async for event in processor(start_task, start_message, None, None)]
+    fake_langgraph_components.reset_fake_components()
+
+    status_task = Task(
+        id="task-governed-product-import-status-check",
+        context_id="ctx-governed-product-import-status",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="Show me the import progress")]),
+        ),
+    )
+    status_message = Message(role=Role.user, parts=[TextPart(text="Show me the import progress")])
+
+    status_events = [event async for event in processor(status_task, status_message, None, None)]
+    status_result = next(event for event in status_events if isinstance(event, Artifact) and event.name == "result")
+    status_payload = status_result.parts[0].data
+
+    assert status_payload["interaction_type"] == "workflow_queued"
+    assert status_payload["workflow_id"] == "wf-governed-import-1"
+    assert any(
+        name == "product.get_product_import_workflow_status"
+        and arguments == {"workflow_id": "wf-governed-import-1"}
+        for name, arguments in fake_langgraph_components.FAKE_TOOL_CALLS
+    )
+
+
+@pytest.mark.asyncio
+async def test_governed_product_import_cancellation_calls_remote_cancel_before_clearing_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "KA2A_TOOL_EXECUTOR",
+        "tests.fake_langgraph_components:build_fake_tool_executor_with_governed_product_import",
+    )
+    monkeypatch.setenv("KA2A_CONTEXT_MEMORY_STORE", "memory")
+
+    processor = make_langgraph_chat_processor_from_env(agent_name="product")
+    start_task = Task(
+        id="task-governed-product-import-cancel-start",
+        context_id="ctx-governed-product-import-cancel",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="I want to import products")]),
+        ),
+        history=[Message(role=Role.user, parts=[TextPart(text="I want to import products")])],
+    )
+    start_message = Message(role=Role.user, parts=[TextPart(text="I want to import products")])
+    _ = [event async for event in processor(start_task, start_message, None, None)]
+    fake_langgraph_components.reset_fake_components()
+
+    cancel_task = Task(
+        id="task-governed-product-import-cancel",
+        context_id="ctx-governed-product-import-cancel",
+        status=TaskStatus(
+            state=TaskState.submitted,
+            message=Message(role=Role.user, parts=[TextPart(text="Cancel the current workflow")]),
+        ),
+    )
+    cancel_message = Message(role=Role.user, parts=[TextPart(text="Cancel the current workflow")])
+    cancel_events = [event async for event in processor(cancel_task, cancel_message, None, None)]
+
+    assert any(
+        name == "product.cancel_product_import_workflow"
+        and arguments == {"workflow_id": "wf-governed-import-1"}
+        for name, arguments in fake_langgraph_components.FAKE_TOOL_CALLS
+    )
+    assert [event for event in cancel_events if isinstance(event, TaskStatus)][-1].state == TaskState.completed
 
 
 @pytest.mark.asyncio

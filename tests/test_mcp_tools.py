@@ -18,7 +18,28 @@ from kafka_a2a.mcp_tools import (
     MultiMcpToolExecutorConfig,
 )
 from kafka_a2a.tenancy import Principal
-from kafka_a2a.tools import ToolContext, ToolExecutor, ToolSpec
+from kafka_a2a.tools import ToolContext, ToolExecutor, ToolSpec, capability_metadata
+
+
+def test_capability_metadata_marks_workflows_and_mutations_for_planning():
+    assert capability_metadata("products.search_products") == {
+        "operation_kind": "read",
+        "risk_tier": "read_only",
+        "requires_confirmation": False,
+        "governed": False,
+    }
+    workflow = capability_metadata("products.start_product_import_workflow")
+    assert workflow["operation_kind"] == "workflow"
+    assert workflow["risk_tier"] == "write_with_confirmation"
+    assert workflow["requires_confirmation"] is True
+    status = capability_metadata("products.get_product_media_workflow_status")
+    assert status == {
+        "operation_kind": "read",
+        "risk_tier": "read_only",
+        "requires_confirmation": False,
+        "governed": False,
+    }
+    assert capability_metadata("products.create_product")["risk_tier"] == "write"
 
 
 class _LocalExecutor(ToolExecutor):
@@ -79,6 +100,32 @@ def test_multi_mcp_config_resolves_agent_specific_servers(tmp_path: Path) -> Non
     assert cfg.servers[0].server_url == "http://inventory-mcp:8000/mcp"
     assert cfg.servers[0].tool_name_prefix == "inventory."
     assert cfg.servers[0].tools == ["reserve_stock", "get_stock"]
+
+
+def test_agent_safe_profile_rejects_ungoverned_direct_mutations(tmp_path: Path) -> None:
+    config_path = tmp_path / "mcp-tools.json"
+    config_path.write_text(
+        json.dumps({
+            "version": 1,
+            "agents": {
+                "agent_safe": {
+                    "servers": [{
+                        "id": "products",
+                        "serverUrl": "http://products-mcp:8000/mcp",
+                        "toolNamePrefix": "products.",
+                        "tools": ["search_products", "create_product"],
+                    }]
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="ungoverned direct mutations"):
+        MultiMcpToolExecutorConfig.from_env({
+            "KA2A_MCP_CONFIG_PATH": str(config_path),
+            "KA2A_AGENT_NAME": "agent_safe",
+        })
 
 
 def test_multi_mcp_config_resolves_multiple_specialists_without_cross_pollution(tmp_path: Path) -> None:
@@ -293,15 +340,20 @@ def test_prod_config_splits_heavy_domains_into_focused_subagents() -> None:
 
     expected = {
         "product_discovery": (["products", "audit"], 15),
-        "product_catalog_admin": (["products"], 20),
+        # Catalog administration now includes the complete approved product
+        # workflow surface (import, creation, improvement, variants, and
+        # pricing), in addition to its read tools.
+        "product_catalog_admin": (["products"], 41),
         "product_merchandising": (["products"], 24),
-        "product_pricing": (["products"], 22),
+            # Pricing includes the shared governed-workflow lifecycle tools
+            # so a specialist can inspect, cancel, and retry its proposals.
+            "product_pricing": (["products"], 30),
         "inventory_visibility": (["inventory", "audit", "notifications"], 23),
-        "inventory_setup": (["inventory"], 21),
+        "inventory_setup": (["inventory"], 36),
         "inventory_procurement": (["inventory", "purchasing", "audit"], 21),
-        "inventory_fulfillment": (["inventory"], 29),
+            "inventory_fulfillment": (["inventory"], 33),
         "pos_live": (["pos", "audit"], 30),
-        "pos_admin": (["pos", "audit"], 23),
+                "pos_admin": (["pos", "audit"], 37),
     }
 
     for agent_name, (server_ids, max_tools) in expected.items():
@@ -409,6 +461,15 @@ async def test_multi_mcp_executor_routes_tools_and_forwards_bearer(monkeypatch: 
 
     tools = await executor.list_tools(ctx=ctx)
     assert [tool.name for tool in tools] == ["product.search", "inventory.reserve_stock"]
+    product_spec = next(tool for tool in tools if tool.name == "product.search")
+    assert product_spec.capability == {
+        "operation_kind": "read",
+        "risk_tier": "read_only",
+        "requires_confirmation": False,
+        "service": "products",
+        "exposure": "full",
+        "governed": False,
+    }
 
     product_list_call = next(call for call in calls if call["server_url"] == "http://products-mcp:8000/mcp")
     inventory_list_call = next(call for call in calls if call["server_url"] == "http://inventory-mcp:8000/mcp")

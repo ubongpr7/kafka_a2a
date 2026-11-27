@@ -7,6 +7,7 @@ import importlib
 import logging
 import os
 import re
+import time
 from contextvars import ContextVar
 from calendar import monthrange
 from collections.abc import AsyncIterator, Callable
@@ -26,6 +27,7 @@ from kafka_a2a.analytics_facts import (
 )
 from kafka_a2a.context_memory import ContextMemory, ContextMemoryStore, InMemoryContextMemoryStore, RedisContextMemoryStore
 from kafka_a2a.decisioning.facade import AgentDecisionFacade
+from kafka_a2a.execution_trace import emit_execution_trace
 from kafka_a2a.memory import KA2A_CONVERSATION_HISTORY_METADATA_KEY
 from kafka_a2a.models import (
     Artifact,
@@ -45,6 +47,7 @@ from kafka_a2a.models import (
 )
 from kafka_a2a.processors import TaskEvent, TaskProcessor
 from kafka_a2a.prompts import resolve_system_prompt_from_env
+from kafka_a2a.report_contract import build_cross_domain_report_metadata, validate_report_metadata
 from kafka_a2a.settings import Ka2aSettings
 from kafka_a2a.tenancy import extract_principal
 from kafka_a2a.tools import ToolContext, ToolExecutor, ToolSpec
@@ -93,6 +96,7 @@ def _render_tool_prompt_block(tools: list[ToolSpec]) -> str:
             "name": t.name,
             "description": t.description,
             "inputSchema": t.input_schema,
+            "capability": t.capability,
         }
         for t in tools
     ]
@@ -107,6 +111,11 @@ def _render_tool_prompt_block(tools: list[ToolSpec]) -> str:
         + "- Use interaction/formatting tools only when the frontend needs structured UI such as a form, selection, confirmation, wizard, table, or insight widget.\n"
         + "- Keep insight responses widget-first and prose-light. The summary should be one sentence or less.\n"
         + "- Never perform a mutation without an explicit confirmation tool step first.\n"
+        + "- Treat workflow_id, workflow_type, workflow_step, expiry, history, and confirmation_token as durable state. Preserve them across turns and never invent or substitute an identifier or token.\n"
+        + "- When a workflow returns confirmation_request, use the matching confirm tool only after the user explicitly approves; use the matching cancel tool when the user declines.\n"
+        + "- When a workflow returns workflow_failed with partial results, explain what succeeded and what failed, and retry only the identifiers explicitly provided by the workflow.\n"
+        + "- After a reconnect or ambiguous timeout, query the workflow status before attempting another mutation.\n"
+        + "- For structured selections, send the user's selected values or IDs exactly as returned by the interaction; never infer unseen catalog IDs.\n"
         + "- If you need a tool, respond with STRICT JSON only (no markdown).\n"
         + '- Output MUST be either a single object or a list of objects shaped like: {"kind":"tool-call","name":"...","arguments":{...}}.\n'
         + '- Never output bare tool names or pseudo-tool JSON such as {"kind":"list_available_agents"} or {"kind":"create_dynamic_form"}.\n'
@@ -3372,6 +3381,87 @@ def _is_host_orchestration_payload(payload: dict[str, Any] | None, *, stage: str
     )
 
 
+def _host_orchestration_attempt_history(
+    previous_state: dict[str, Any] | None,
+    *,
+    plan: list[str],
+    completed_agents: list[str],
+    failed_agents: list[str],
+) -> list[dict[str, Any]]:
+    """Build bounded, non-sensitive recovery telemetry for a review workflow."""
+    previous = previous_state.get("attempt_history") if isinstance(previous_state, dict) else []
+    history = [item for item in previous if isinstance(item, dict)][-7:]
+    prior_attempts = [
+        int(item.get("attempt"))
+        for item in (previous if isinstance(previous, list) else [])
+        if isinstance(item, dict) and str(item.get("attempt") or "").isdigit()
+    ]
+    history.append(
+        {
+            "attempt": (max(prior_attempts) + 1) if prior_attempts else len(history) + 1,
+            "planned_agents": list(plan),
+            "completed_agents": list(completed_agents),
+            "failed_agents": list(failed_agents),
+            "status": "partial" if failed_agents else "completed",
+        }
+    )
+    return history
+
+
+def _host_orchestration_replan(
+    previous_state: dict[str, Any] | None,
+    *,
+    remaining_agents: list[str],
+    available_names: set[str],
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """Re-plan a recovery turn without routing to specialists that disappeared."""
+    previous_plan = [
+        str(name).strip()
+        for name in (previous_state.get("plan") or [] if isinstance(previous_state, dict) else [])
+        if str(name).strip()
+    ]
+    retry_plan = [
+        name for name in remaining_agents
+        if not available_names or name in available_names
+    ]
+    skipped_agents = [name for name in remaining_agents if name not in retry_plan]
+    prior = previous_state.get("replan_history") if isinstance(previous_state, dict) else []
+    history = [item for item in prior if isinstance(item, dict)][-7:]
+    prior_revisions = [
+        int(item.get("revision"))
+        for item in (prior if isinstance(prior, list) else [])
+        if isinstance(item, dict) and str(item.get("revision") or "").isdigit()
+    ]
+    history.append(
+        {
+            "revision": (max(prior_revisions) + 1) if prior_revisions else 1,
+            "reason": "retry_missing",
+            "previous_plan": previous_plan or list(remaining_agents),
+            "retry_agents": list(retry_plan),
+            "skipped_agents": list(skipped_agents),
+        }
+    )
+    return retry_plan, skipped_agents, history
+
+
+def _host_orchestration_section_map(
+    sections: list[dict[str, Any]],
+    *,
+    excluded_domains: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Index specialist sections by their canonical host domain."""
+    excluded = set(excluded_domains or set())
+    indexed: dict[str, dict[str, Any]] = {}
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        raw_name = str(section.get("agent_name") or "").strip()
+        domain = _canonical_host_domain_agent(raw_name) or raw_name
+        if domain and domain not in excluded:
+            indexed[domain] = section
+    return indexed
+
+
 def _host_orchestration_plan(query: str, agent_summaries: list[dict[str, Any]] | None) -> list[str]:
     text = _normalize_user_text(query)
     if not text:
@@ -3526,6 +3616,190 @@ def _host_orchestration_next_request(workflow_state: dict[str, Any], next_agent:
 
 def _host_orchestration_should_auto_continue(query: str, plan: list[str] | None) -> bool:
     return _is_cross_domain_business_review_query(query) and len(plan or []) > 1
+
+
+async def _parallel_business_review_delegations(
+    *,
+    original_request: str,
+    orchestration_plan: list[str],
+    tool_executor: ToolExecutor,
+    tool_ctx: ToolContext,
+) -> list[dict[str, Any]]:
+    """Run independent business-review specialists concurrently.
+
+    The review domains use the same original request and do not depend on one
+    another's output. Running them as one gather preserves the configured
+    presentation order while avoiding the old serial POS -> inventory ->
+    product latency. Each result remains isolated so one unavailable
+    specialist becomes a partial section instead of aborting the whole review.
+    """
+
+    async def _run_one(agent_name: str) -> dict[str, Any]:
+        trace_metadata = tool_ctx.metadata if isinstance(tool_ctx, ToolContext) else None
+        emit_execution_trace(
+            event="delegation_started",
+            agent="host",
+            task_id=None,
+            context_id=None,
+            metadata=trace_metadata,
+            fields={"specialist": agent_name, "workflow": "business_review"},
+        )
+        request = _host_orchestration_next_request(
+            {"original_request": original_request, "completed_agents": [], "last_response_text": ""},
+            agent_name,
+        )
+        try:
+            delegated = await tool_executor.call_tool(
+                name="delegate_to_agent",
+                arguments={"request": request, "agent_name": agent_name},
+                ctx=tool_ctx,
+            )
+        except Exception as exc:
+            emit_execution_trace(
+                event="delegation_finished",
+                agent="host",
+                task_id=None,
+                context_id=None,
+                metadata=trace_metadata,
+                outcome="error",
+                fields={"specialist": agent_name, "workflow": "business_review"},
+            )
+            return {"agent_name": agent_name, "error": str(exc).strip() or "Delegation failed."}
+        response = _coerce_delegated_response(delegated, fallback_agent_name=agent_name)
+        if response is None:
+            emit_execution_trace(
+                event="delegation_finished",
+                agent="host",
+                task_id=None,
+                context_id=None,
+                metadata=trace_metadata,
+                outcome="unusable_result",
+                fields={"specialist": agent_name, "workflow": "business_review"},
+            )
+            return {"agent_name": agent_name, "error": "Delegation did not return a usable result."}
+        emit_execution_trace(
+            event="delegation_finished",
+            agent="host",
+            task_id=None,
+            context_id=None,
+            metadata=trace_metadata,
+            outcome=str(response.get("delegated_final_state") or "unknown"),
+            fields={"specialist": agent_name, "workflow": "business_review"},
+        )
+        return {"agent_name": agent_name, "response": response}
+
+    return list(await asyncio.gather(*(_run_one(agent) for agent in orchestration_plan)))
+
+
+def _business_review_sections_from_parallel_results(
+    results: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Convert parallel specialist responses into composable sections."""
+    sections: list[dict[str, Any]] = []
+    failed_agents: list[str] = []
+    for result in results:
+        agent_name = str(result.get("agent_name") or "").strip()
+        response = result.get("response")
+        if isinstance(response, dict):
+            payload = (
+                _insight_response_from_parts(response.get("response_parts") or [])
+                or _insight_response_from_artifacts(response.get("child_artifacts") or {})
+            )
+            if response.get("delegated_final_state") == TaskState.completed:
+                section = {
+                    "agent_name": response.get("delegated_agent") or agent_name,
+                    "text": response.get("response_text") or "",
+                    "payload": payload,
+                }
+                reflected, retryable = _reflect_business_review_section(section)
+                sections.append(reflected)
+                if retryable:
+                    failed_agents.append(agent_name)
+                continue
+            failed_agents.append(agent_name)
+            sections.append({
+                "agent_name": agent_name,
+                "text": response.get("response_text") or "The specialist did not complete its review.",
+                "payload": {
+                    "kind": "insight_response",
+                    "summary": "This review section did not complete.",
+                    "review_coverage": {"status": "unavailable", "sources_attempted": 1, "sources_available": 0},
+                    "warnings": ["The specialist did not complete its review."],
+                },
+            })
+            continue
+        failed_agents.append(agent_name)
+        error_text = str(result.get("error") or "The specialist was unavailable.").strip()
+        sections.append({
+            "agent_name": agent_name,
+            "text": error_text,
+            "payload": {
+                "kind": "insight_response",
+                "summary": "This review section was unavailable.",
+                "review_coverage": {"status": "unavailable", "sources_attempted": 1, "sources_available": 0},
+                "warnings": [error_text[:320]],
+            },
+        })
+    return sections, failed_agents
+
+
+def _reflect_business_review_section(section: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Validate specialist evidence before the host treats a section as complete.
+
+    A delegated task can finish successfully while still returning an empty,
+    malformed, or contradictory insight envelope.  Keep that result visible,
+    but downgrade it to an unavailable section so the recovery flow can retry
+    only the affected specialist.
+    """
+    reflected = dict(section)
+    payload = section.get("payload")
+    if not isinstance(payload, dict):
+        # Preserve legacy/plain-text specialists.  They remain visible to the
+        # composer, while structured insight envelopes receive the stricter
+        # evidence reflection below.
+        reflected["reflection"] = {"status": "not_applicable", "evidence_status": "text_only"}
+        return reflected, False
+
+    normalized = normalize_insight_response_contract(payload=payload)
+    validation = validate_insight_response_contract(payload=normalized)
+    widgets = normalized.get("widgets") if isinstance(normalized.get("widgets"), list) else []
+    usable_widgets = [widget for widget in widgets if isinstance(widget, dict)]
+    coverage = normalized.get("review_coverage") if isinstance(normalized.get("review_coverage"), dict) else {}
+    status = str(coverage.get("status") or "").strip().lower()
+    attempted = coverage.get("sources_attempted")
+    available = coverage.get("sources_available")
+    reasons = list(validation.get("errors") or [])
+    if not usable_widgets:
+        reasons.append("The specialist returned no usable insight widgets.")
+    if status == "complete" and attempted is None and available is None and not normalized.get("data_sources"):
+        reasons.append("The specialist marked the review complete without source evidence or source counts.")
+
+    if reasons:
+        warnings = [
+            str(item).strip()
+            for item in (normalized.get("warnings") if isinstance(normalized.get("warnings"), list) else [])
+            if str(item).strip()
+        ]
+        warnings.extend(reasons)
+        reflected["payload"] = {
+            **normalized,
+            "review_coverage": {
+                **coverage,
+                "status": "unavailable",
+                "sources_attempted": attempted if attempted is not None else 1,
+                "sources_available": available if available is not None else 0,
+            },
+            "confidence": "low",
+            "warnings": list(dict.fromkeys(warnings))[:12],
+        }
+        reflected["reflection"] = {"status": "downgraded", "reasons": reasons[:12]}
+        return reflected, True
+
+    reflected["payload"] = normalized
+    reflected["reflection"] = {"status": "accepted", "evidence_status": status or "observed"}
+    # A partial source set is still useful to the user, but it remains
+    # retryable so the host can refresh only this specialist later.
+    return reflected, status in {"partial", "unavailable"}
 
 
 def _host_orchestration_compose_final_text(
@@ -6798,6 +7072,175 @@ def _inventory_procurement_execute_action(
     return "inventory.add_purchase_order_line_item", filtered, _missing_required_arguments(spec, filtered)
 
 
+def _governed_inventory_workflow_request(
+    *,
+    action: str,
+    form_data: dict[str, Any],
+    tool_names: set[str],
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Translate legacy inventory forms into durable MCP workflow calls.
+
+    The inventory agents still use forms as their presentation layer, but the
+    safe MCP profile must own the mutation boundary. Returning ``None`` keeps
+    legacy/full-profile behavior available when the governed pair is absent;
+    when both tools are exposed, the caller must use the workflow instead of a
+    direct mutation.
+    """
+    specs: dict[str, tuple[str, str]] = {
+        "add_purchase_order_line_item": (
+            "inventory.start_purchase_order_line_item_workflow",
+            "inventory.confirm_purchase_order_line_item_workflow",
+        ),
+        "transfer_location_stock": (
+            "inventory.start_inventory_transfer_workflow",
+            "inventory.confirm_inventory_transfer_workflow",
+        ),
+        "adjust_inventory_item_stock": (
+            "inventory.start_inventory_adjustment_workflow",
+            "inventory.confirm_inventory_adjustment_workflow",
+        ),
+    }
+    start_tool, confirm_tool = specs.get(action, ("", ""))
+    if not start_tool or start_tool not in tool_names or confirm_tool not in tool_names:
+        return None
+
+    if action == "add_purchase_order_line_item":
+        purchase_order_id = str(form_data.get("purchase_order_id") or "").strip()
+        payload = {
+            key: value
+            for key, value in {
+                "inventory_item_id": str(form_data.get("inventory_item_id") or "").strip(),
+                "quantity": form_data.get("quantity"),
+                "unit_price": form_data.get("unit_price"),
+                "description": str(form_data.get("description") or "").strip(),
+            }.items()
+            if value not in (None, "", [], {})
+        }
+        return start_tool, confirm_tool, {"purchase_order_id": purchase_order_id, "payload": payload}
+
+    if action == "transfer_location_stock":
+        from_location_id = str(form_data.get("from_location_id") or "").strip()
+        payload = {
+            "transfers": [
+                {
+                    key: value
+                    for key, value in {
+                        "inventory_item_id": str(form_data.get("inventory_item_id") or "").strip(),
+                        "from_location_id": from_location_id,
+                        "to_location_id": str(form_data.get("to_location_id") or "").strip(),
+                        "quantity": form_data.get("quantity"),
+                        "notes": str(form_data.get("notes") or "").strip(),
+                    }.items()
+                    if value not in (None, "", [], {})
+                }
+            ],
+            "reason": str(form_data.get("reason") or "").strip(),
+            "notes": str(form_data.get("notes") or "").strip(),
+        }
+        payload = {key: value for key, value in payload.items() if value not in (None, "", [], {})}
+        return start_tool, confirm_tool, {"location_id": from_location_id, "payload": payload}
+
+    inventory_item_id = str(form_data.get("inventory_item_id") or "").strip()
+    adjustment = {
+        key: value
+        for key, value in {
+            "inventory_item_id": inventory_item_id,
+            "stock_location_id": str(form_data.get("stock_location_id") or "").strip(),
+            "quantity": form_data.get("quantity"),
+            "adjustment_type": str(form_data.get("adjustment_type") or "").strip(),
+            "notes": str(form_data.get("notes") or "").strip(),
+        }.items()
+        if value not in (None, "", [], {})
+    }
+    payload = {
+        "adjustments": [adjustment],
+        "reason": str(form_data.get("reason") or "").strip(),
+        "notes": str(form_data.get("notes") or "").strip(),
+    }
+    payload = {key: value for key, value in payload.items() if value not in (None, "", [], {})}
+    return start_tool, confirm_tool, {"inventory_item_id": inventory_item_id, "payload": payload}
+
+
+def _governed_pos_workflow_request(
+    *,
+    action: str,
+    form_data: dict[str, Any],
+    tool_names: set[str],
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Translate a POS payment form into the confirmation-protected workflow."""
+    workflow_tools = {
+        "process_pos_payment": (
+            "pos.start_pos_payment_workflow",
+            "pos.confirm_pos_payment_workflow",
+        ),
+        "cancel_pos_order": (
+            "pos.start_pos_order_cancel_workflow",
+            "pos.confirm_pos_order_cancel_workflow",
+        ),
+        "pos_inventory_action": (
+            "pos.start_pos_inventory_workflow",
+            "pos.confirm_pos_inventory_workflow",
+        ),
+        "edit_pos_order": (
+            "pos.start_pos_order_edit_workflow",
+            "pos.confirm_pos_order_edit_workflow",
+        ),
+    }
+    start_tool, confirm_tool = workflow_tools.get(action, ("", ""))
+    if not start_tool:
+        return None
+    if start_tool not in tool_names or confirm_tool not in tool_names:
+        return None
+    order_id = str(form_data.get("order_id") or "").strip()
+    if action == "cancel_pos_order":
+        payload = {
+            "reason": str(form_data.get("reason") or "").strip(),
+        }
+        payload = {key: value for key, value in payload.items() if value not in (None, "", [], {})}
+        return start_tool, confirm_tool, {"order_id": order_id, "payload": payload}
+    if action == "pos_inventory_action":
+        payload = {
+            "reason": str(form_data.get("reason") or "").strip(),
+            "notes": str(form_data.get("notes") or "").strip(),
+        }
+        payload = {key: value for key, value in payload.items() if value not in (None, "", [], {})}
+        return start_tool, confirm_tool, {
+            "order_id": order_id,
+            "action": str(form_data.get("inventory_action") or "reserve").strip().lower(),
+            "payload": payload,
+        }
+    if action == "edit_pos_order":
+        payload = {
+            key: value
+            for key, value in {
+                "item_id": str(form_data.get("item_id") or "").strip(),
+                "quantity": form_data.get("quantity"),
+                "unit_price": form_data.get("unit_price"),
+                "discount_id": str(form_data.get("discount_id") or "").strip(),
+                "tip_amount": form_data.get("tip_amount"),
+                "customer_id": str(form_data.get("customer_id") or "").strip(),
+                "table_id": str(form_data.get("table_id") or "").strip(),
+                "notes": str(form_data.get("notes") or "").strip(),
+            }.items()
+            if value not in (None, "", [], {})
+        }
+        return start_tool, confirm_tool, {
+            "order_id": order_id,
+            "action": str(form_data.get("edit_action") or "add_item").strip().lower(),
+            "payload": payload,
+        }
+    payload = {
+        key: value
+        for key, value in {
+            "amount": form_data.get("amount"),
+            "payment_method": str(form_data.get("payment_method") or "").strip(),
+            "reference": str(form_data.get("reference") or "").strip(),
+        }.items()
+        if value not in (None, "", [], {})
+    }
+    return start_tool, confirm_tool, {"order_id": order_id, "payload": payload}
+
+
 async def _product_merchandising_dynamic_form_payload(
     *,
     action: str,
@@ -7023,6 +7466,43 @@ def _pos_admin_action_from_text(text: str) -> str | None:
     )
     if normalized.startswith(read_only_prefixes):
         return None
+    if any(
+        token in normalized
+        for token in (
+            "process payment",
+            "take payment",
+            "charge order",
+            "complete payment",
+            "receive payment",
+        )
+    ):
+        return "process_pos_payment"
+    if any(token in normalized for token in ("cancel order", "void order", "cancel the order")):
+        return "cancel_pos_order"
+    if any(
+        token in normalized
+        for token in (
+            "reserve stock for order",
+            "reserve inventory for order",
+            "fulfill order inventory",
+            "fulfil order inventory",
+            "release order reservation",
+        )
+    ):
+        return "pos_inventory_action"
+    if any(
+        token in normalized
+        for token in (
+            "edit order",
+            "add item to order",
+            "remove item from order",
+            "apply discount to order",
+            "add tip to order",
+            "assign customer to order",
+            "assign table to order",
+        )
+    ):
+        return "edit_pos_order"
     if any(
         token in normalized
         for token in (
@@ -13757,6 +14237,7 @@ def _combine_business_review_insights(
     source_attempts = len(payloads)
     source_successes = 0
     unavailable_sources: list[str] = []
+    section_names: list[str] = []
 
     for payload in payloads:
         if not isinstance(payload, dict):
@@ -13766,8 +14247,15 @@ def _combine_business_review_insights(
         if isinstance(source_status, dict) and str(source_status.get("status") or "").strip() == "unavailable":
             label = str(source_status.get("label") or "a required data check").strip()
             unavailable_sources.append(label or "a required data check")
+            if label:
+                section_names.append(label)
             continue
         source_successes += 1
+        source_status_label = (
+            str(source_status.get("label") or "").strip() if isinstance(source_status, dict) else ""
+        )
+        if source_status_label:
+            section_names.append(source_status_label)
         widgets.extend(
             widget
             for widget in (payload.get("widgets") if isinstance(payload.get("widgets"), list) else [])
@@ -13822,6 +14310,28 @@ def _combine_business_review_insights(
         labels = ", ".join(dict.fromkeys(unavailable_sources))
         warnings.append(f"Unavailable review data checks: {labels}.")
 
+    report = build_cross_domain_report_metadata(
+        coverage_status=coverage_status,
+        sources_attempted=source_attempts,
+        sources_available=source_successes,
+        unavailable_sources=unavailable_sources,
+        sections=section_names,
+    )
+    report_validation = validate_report_metadata(report)
+    if not report_validation["valid"]:
+        logger.error(
+            "cross-domain report contract failed validation: %s",
+            report_validation.get("reason"),
+        )
+        warnings.append("The report coverage contract was invalid, so coverage is marked unavailable.")
+        report = build_cross_domain_report_metadata(
+            coverage_status="unavailable",
+            sources_attempted=source_attempts,
+            sources_available=0,
+            unavailable_sources=["report contract"],
+            sections=[],
+        )
+
     return {
         "kind": "insight_response",
         "title": title,
@@ -13836,6 +14346,7 @@ def _combine_business_review_insights(
             "sources_attempted": source_attempts,
             "sources_available": source_successes,
         },
+        "report": report,
         "warnings": list(dict.fromkeys(warnings))[:12],
     }
 
@@ -14401,6 +14912,52 @@ async def _host_named_insight_payload(
 
 def _parse_pos_admin_prefill_from_text(action: str, text: str) -> dict[str, Any]:
     prefill: dict[str, Any] = {}
+    if action in {"process_pos_payment", "cancel_pos_order", "pos_inventory_action", "edit_pos_order"}:
+        order_id = _extract_first_named_value(
+            text,
+            (
+                r"(?:^|\n)\s*(?:order|order\s+id)\s*[:=-]\s*(?P<value>[^\n]+)",
+                r"\b(?:for|on)\s+order\s+(?P<value>[^,\n.]+)",
+            ),
+        )
+        amount = _extract_first_named_value(
+            text,
+            (r"(?:^|\n)\s*amount\s*[:=-]?\s*(?P<value>\d+(?:\.\d+)?)",),
+        )
+        payment_method = _extract_first_named_value(
+            text,
+            (r"(?:^|\n)\s*(?:payment\s+method|method)\s*[:=-]\s*(?P<value>[^\n]+)",),
+        )
+        if order_id:
+            prefill["order_id"] = order_id
+        if amount:
+            prefill["amount"] = amount
+        if payment_method:
+            prefill["payment_method"] = payment_method.lower().replace(" ", "_")
+        normalized = _normalize_user_text(text)
+        if action == "cancel_pos_order":
+            reason = _extract_first_named_value(text, (r"(?:^|\n)\s*reason\s*[:=-]\s*(?P<value>[^\n]+)",))
+            if reason:
+                prefill["reason"] = reason
+        elif action == "pos_inventory_action":
+            prefill["inventory_action"] = "fulfill" if any(token in normalized for token in ("fulfill", "fulfil")) else "reserve"
+            reason = _extract_first_named_value(text, (r"(?:^|\n)\s*(?:reason|notes)\s*[:=-]\s*(?P<value>[^\n]+)",))
+            if reason:
+                prefill["reason"] = reason
+        elif action == "edit_pos_order":
+            if "remove item" in normalized:
+                prefill["edit_action"] = "remove_item"
+            elif "discount" in normalized:
+                prefill["edit_action"] = "apply_discount"
+            elif "tip" in normalized:
+                prefill["edit_action"] = "add_tip"
+            elif "customer" in normalized:
+                prefill["edit_action"] = "assign_customer"
+            elif "table" in normalized:
+                prefill["edit_action"] = "assign_table"
+            else:
+                prefill["edit_action"] = "add_item"
+        return prefill
     if action == "create_pos_terminal":
         terminal_name = _extract_first_named_value(
             text,
@@ -14455,6 +15012,105 @@ async def _pos_admin_dynamic_form_payload(
     text: str,
 ) -> dict[str, Any] | None:
     prefill = _parse_pos_admin_prefill_from_text(action, text)
+    if action == "cancel_pos_order":
+        return _with_interaction_metadata(
+            {
+                "interaction_type": "dynamic_form",
+                "title": "Cancel POS Order",
+                "description": "Review the order and cancellation reason before changing its state.",
+                "fields": [
+                    {"name": "order_id", "type": "text", "label": "Order ID", "required": True, "placeholder": "Order identifier"},
+                    {"name": "reason", "type": "textarea", "label": "Reason", "required": False, "placeholder": "Why should this order be cancelled?"},
+                ],
+                "current_values": {key: value for key, value in {"order_id": prefill.get("order_id"), "reason": prefill.get("reason")}.items() if value not in (None, "", [], {})},
+            },
+            workflow="pos_admin_mutation",
+            workflow_stage="form",
+            mutation_action=action,
+        )
+    if action == "pos_inventory_action":
+        return _with_interaction_metadata(
+            {
+                "interaction_type": "dynamic_form",
+                "title": "Update POS Order Inventory",
+                "description": "Review the order inventory action before reserving or fulfilling stock.",
+                "fields": [
+                    {"name": "order_id", "type": "text", "label": "Order ID", "required": True, "placeholder": "Order identifier"},
+                    {"name": "inventory_action", "type": "select", "label": "Inventory Action", "required": True, "options": [
+                        {"value": "reserve", "label": "Reserve stock"},
+                        {"value": "fulfill", "label": "Fulfill stock"},
+                    ], "placeholder": "Select an inventory action"},
+                    {"name": "reason", "type": "textarea", "label": "Reason", "required": False, "placeholder": "Optional reason"},
+                    {"name": "notes", "type": "textarea", "label": "Notes", "required": False, "placeholder": "Optional notes"},
+                ],
+                "current_values": {key: value for key, value in {"order_id": prefill.get("order_id"), "inventory_action": prefill.get("inventory_action"), "reason": prefill.get("reason")}.items() if value not in (None, "", [], {})},
+            },
+            workflow="pos_admin_mutation",
+            workflow_stage="form",
+            mutation_action=action,
+        )
+    if action == "edit_pos_order":
+        return _with_interaction_metadata(
+            {
+                "interaction_type": "dynamic_form",
+                "title": "Edit POS Order",
+                "description": "Review the order edit before applying it.",
+                "fields": [
+                    {"name": "order_id", "type": "text", "label": "Order ID", "required": True, "placeholder": "Order identifier"},
+                    {"name": "edit_action", "type": "select", "label": "Edit Action", "required": True, "options": [
+                        {"value": "add_item", "label": "Add item"},
+                        {"value": "remove_item", "label": "Remove item"},
+                        {"value": "apply_discount", "label": "Apply discount"},
+                        {"value": "add_tip", "label": "Add tip"},
+                        {"value": "assign_customer", "label": "Assign customer"},
+                        {"value": "assign_table", "label": "Assign table"},
+                    ], "placeholder": "Select an edit action"},
+                    {"name": "item_id", "type": "text", "label": "Item ID", "required": False, "placeholder": "Required for item changes"},
+                    {"name": "quantity", "type": "text", "label": "Quantity", "required": False, "placeholder": "1"},
+                    {"name": "unit_price", "type": "text", "label": "Unit Price", "required": False, "placeholder": "Optional price override"},
+                    {"name": "discount_id", "type": "text", "label": "Discount ID", "required": False, "placeholder": "Required for discounts"},
+                    {"name": "tip_amount", "type": "text", "label": "Tip Amount", "required": False, "placeholder": "Required for tips"},
+                    {"name": "customer_id", "type": "text", "label": "Customer ID", "required": False, "placeholder": "Required for customer assignment"},
+                    {"name": "table_id", "type": "text", "label": "Table ID", "required": False, "placeholder": "Required for table assignment"},
+                    {"name": "notes", "type": "textarea", "label": "Notes", "required": False, "placeholder": "Optional notes"},
+                ],
+                "current_values": {key: value for key, value in {"order_id": prefill.get("order_id"), "edit_action": prefill.get("edit_action")}.items() if value not in (None, "", [], {})},
+            },
+            workflow="pos_admin_mutation",
+            workflow_stage="form",
+            mutation_action=action,
+        )
+    if action == "process_pos_payment":
+        return _with_interaction_metadata(
+            {
+                "interaction_type": "dynamic_form",
+                "title": "Process POS Payment",
+                "description": "Review the order, amount, and payment method before processing this payment.",
+                "fields": [
+                    {"name": "order_id", "type": "text", "label": "Order ID", "required": True, "placeholder": "Order identifier"},
+                    {"name": "amount", "type": "text", "label": "Amount", "required": True, "placeholder": "25000"},
+                    {"name": "payment_method", "type": "select", "label": "Payment Method", "required": True, "options": [
+                        {"value": "cash", "label": "Cash"},
+                        {"value": "card", "label": "Card"},
+                        {"value": "transfer", "label": "Bank transfer"},
+                        {"value": "mobile_money", "label": "Mobile money"},
+                    ], "placeholder": "Select a payment method"},
+                    {"name": "reference", "type": "text", "label": "Reference", "required": False, "placeholder": "Optional payment reference"},
+                ],
+                "current_values": {
+                    key: value
+                    for key, value in {
+                        "order_id": prefill.get("order_id"),
+                        "amount": prefill.get("amount"),
+                        "payment_method": prefill.get("payment_method"),
+                    }.items()
+                    if value not in (None, "", [], {})
+                },
+            },
+            workflow="pos_admin_mutation",
+            workflow_stage="form",
+            mutation_action=action,
+        )
     if action == "create_pos_terminal":
         return _with_interaction_metadata(
             {
@@ -14518,6 +15174,18 @@ async def _pos_admin_prepare_execution(
     tool_executor: ToolExecutor,
     tool_ctx: ToolContext,
 ) -> tuple[str, dict[str, Any], list[str]]:
+    if action == "process_pos_payment":
+        spec = _tool_spec_by_name(tool_specs, "pos.process_pos_payment")
+        payload_spec = _nested_object_tool_spec(spec, "payload")
+        payload_arguments: dict[str, Any] = {}
+        for key in ("amount", "payment_method", "reference"):
+            _set_schema_arg(payload_arguments, payload_spec, [key, key.replace("_", "")], str(form_data.get(key) or "").strip() or None)
+        arguments: dict[str, Any] = {}
+        _set_schema_arg(arguments, spec, ["order_id", "orderId"], str(form_data.get("order_id") or "").strip() or None)
+        if payload_arguments:
+            arguments["payload"] = payload_arguments
+        filtered = _filtered_tool_arguments(spec, arguments)
+        return "pos.process_pos_payment", filtered, _missing_required_arguments(spec, filtered)
     if action == "create_pos_discount":
         spec = _tool_spec_by_name(tool_specs, "pos.create_pos_discount")
         payload_spec = _nested_object_tool_spec(spec, "payload")
@@ -18219,7 +18887,7 @@ def make_langgraph_chat_processor_from_env(
             profile=profile if isinstance(profile, dict) and profile else existing_profile or None,
         )
 
-    async def _proc(
+    async def _proc_inner(
         task: Task,
         message: Message,
         configuration: TaskConfiguration | None,
@@ -18408,6 +19076,42 @@ def make_langgraph_chat_processor_from_env(
             # Cancellation must win over every workflow-specific parser. Without
             # this guard, a cancellation typed while a form or picker is open can
             # be mistaken for a new import or clarification request.
+            remote_workflow_id = ""
+            remote_workflow_type = ""
+            if isinstance(saved_workflow_state, dict):
+                remote_workflow_id = str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                remote_workflow_type = str(saved_workflow_state.get("mcp_workflow_type") or "").strip()
+            if not remote_workflow_id and isinstance(last_interaction_payload, dict):
+                remote_workflow_id = str(
+                    last_interaction_payload.get("mcp_workflow_id") or last_interaction_payload.get("workflow_id") or ""
+                ).strip()
+                remote_workflow_type = str(
+                    last_interaction_payload.get("mcp_workflow_type") or last_interaction_payload.get("workflow_type") or ""
+                ).strip()
+            cancel_tool_by_workflow_type = {
+                "product_import": "product.cancel_product_import_workflow",
+                "product_media_change": "product.cancel_product_media_workflow",
+                "product_ai_bulk_creation": "product.cancel_ai_bulk_product_workflow",
+                "product_creation": "product.cancel_product_mutation_workflow",
+                "product_improvement": "product.cancel_product_mutation_workflow",
+                "product_variant_creation": "product.cancel_product_mutation_workflow",
+                "product_price_change": "product.cancel_product_mutation_workflow",
+                "bulk_product_price_change": "product.cancel_product_mutation_workflow",
+                "pricing_strategy_creation": "product.cancel_product_mutation_workflow",
+                "pricing_rule_creation": "product.cancel_product_mutation_workflow",
+            }
+            cancel_tool = cancel_tool_by_workflow_type.get(remote_workflow_type)
+            if remote_workflow_id and tool_executor is not None and cancel_tool in tool_names:
+                try:
+                    await tool_executor.call_tool(
+                        name=cancel_tool,
+                        arguments={"workflow_id": remote_workflow_id},
+                        ctx=tool_ctx,
+                    )
+                except Exception:
+                    # The local conversation must still be cancellable if the
+                    # remote workflow has already expired or is down.
+                    pass
             await _save_workflow_state(
                 context_id=task.context_id,
                 metadata=metadata,
@@ -18785,6 +19489,200 @@ def make_langgraph_chat_processor_from_env(
                 user_text_for_memory = merged_from_workflow_state
                 saved_workflow_state = None
                 await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+        if (
+            _canonical_host_domain_agent(agent_name) == "host"
+            and tool_executor is not None
+            and interaction_response is not None
+            and _is_host_orchestration_payload(last_interaction_payload, stage="partial_review")
+        ):
+            orchestration_state = (
+                saved_workflow_state
+                if isinstance(saved_workflow_state, dict)
+                and str(saved_workflow_state.get("workflow") or "").strip().lower() == "host_orchestration"
+                else last_interaction_payload
+            )
+            selected_value = _selected_interaction_value(interaction_response) or "finish_available"
+            if selected_value != "retry_missing":
+                partial_report = orchestration_state.get("partial_report") if isinstance(orchestration_state, dict) else None
+                await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+                saved_workflow_state = None
+                response_parts = [DataPart(data=partial_report)] if isinstance(partial_report, dict) else [TextPart(text="The available business-review sections are ready.")]
+                response_text = json.dumps(partial_report, ensure_ascii=False) if isinstance(partial_report, dict) else _text_from_parts(response_parts)
+                yield Artifact(name="result", parts=response_parts)
+                yield TaskStatus(state=TaskState.completed, message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id))
+                await _maybe_update_memory(
+                    llm=llm,
+                    context_id=task.context_id,
+                    metadata=metadata,
+                    existing=mem,
+                    history=history if isinstance(history, list) else None,
+                    user_text=user_text_for_memory,
+                    assistant_text=response_text,
+                    response_parts=response_parts,
+                )
+                return
+
+            remaining_agents = [
+                str(name).strip()
+                for name in (orchestration_state.get("remaining_agents") or [] if isinstance(orchestration_state, dict) else [])
+                if str(name).strip()
+            ]
+            original_request = str(orchestration_state.get("original_request") or user_text_for_memory).strip() if isinstance(orchestration_state, dict) else user_text_for_memory
+            if not remaining_agents:
+                await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+                saved_workflow_state = None
+                response_text = "There are no unavailable review sections left to retry."
+                response_parts = [TextPart(text=response_text)]
+                yield Artifact(name="result", parts=response_parts)
+                yield TaskStatus(state=TaskState.completed, message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id))
+                return
+
+            retry_plan, skipped_agents, replan_history = _host_orchestration_replan(
+                orchestration_state if isinstance(orchestration_state, dict) else None,
+                remaining_agents=remaining_agents,
+                available_names=available_names,
+            )
+
+            yield TaskStatus(
+                state=TaskState.working,
+                message=Message(
+                    role=Role.agent,
+                    parts=[TextPart(text=(
+                        f"Retrying the {_friendly_agent_label(retry_plan[0])} review section(s)."
+                        if retry_plan
+                        else "The unavailable review section(s) are not currently exposed for retry."
+                    ))],
+                    context_id=task.context_id,
+                ),
+            )
+            retry_results = await _parallel_business_review_delegations(
+                original_request=original_request,
+                orchestration_plan=retry_plan,
+                tool_executor=tool_executor,
+                tool_ctx=tool_ctx,
+            )
+            retried_sections, failed_agents = _business_review_sections_from_parallel_results(retry_results)
+            failed_agents = list(dict.fromkeys([*failed_agents, *skipped_agents]))
+            previous_sections = orchestration_state.get("completed_sections") if isinstance(orchestration_state, dict) else []
+            section_by_agent = _host_orchestration_section_map(
+                previous_sections if isinstance(previous_sections, list) else [],
+                excluded_domains=set(retry_plan),
+            )
+            section_by_agent.update(_host_orchestration_section_map(retried_sections))
+            plan = [str(name).strip() for name in (orchestration_state.get("plan") or []) if str(name).strip()] if isinstance(orchestration_state, dict) else remaining_agents
+            combined_sections = [section_by_agent[name] for name in plan if name in section_by_agent]
+            response_payload = _host_orchestration_compose_final_payload(original_request, combined_sections)
+            completed_agents = [name for name in plan if name not in failed_agents]
+            attempt_history = _host_orchestration_attempt_history(
+                orchestration_state if isinstance(orchestration_state, dict) else None,
+                plan=plan,
+                completed_agents=completed_agents,
+                failed_agents=failed_agents,
+            )
+            if failed_agents:
+                response_payload["recovery"] = {
+                    "available": True,
+                    "workflow": "host_orchestration",
+                    "stage": "partial_review",
+                    "retryable_agents": failed_agents,
+                    "attempt": attempt_history[-1]["attempt"],
+                    "attempt_history": attempt_history,
+                    "plan_revision": replan_history[-1]["revision"],
+                    "replan_history": replan_history,
+                    "message": "Some review sections are still unavailable.",
+                }
+                recovery_state = {
+                    "workflow": "host_orchestration",
+                    "status": "partial",
+                    "stage": "partial_review",
+                    "original_request": original_request,
+                    "plan": plan,
+                    "completed_agents": completed_agents,
+                    "remaining_agents": failed_agents,
+                    "completed_sections": combined_sections,
+                    "partial_report": response_payload,
+                    "attempt_history": attempt_history,
+                    "plan_revision": replan_history[-1]["revision"],
+                    "replan_history": replan_history,
+                }
+                await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=recovery_state)
+                saved_workflow_state = recovery_state
+            else:
+                if attempt_history[-1]["attempt"] > 1:
+                    response_payload["recovery"] = {
+                        "available": False,
+                        "resolved": True,
+                        "workflow": "host_orchestration",
+                        "stage": "completed",
+                        "attempt": attempt_history[-1]["attempt"],
+                        "attempt_history": attempt_history,
+                        "message": "All previously unavailable review sections were recovered.",
+                    }
+                await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+                saved_workflow_state = None
+            if failed_agents and "create_multiple_choice" in tool_names:
+                try:
+                    recovery_interaction = await tool_executor.call_tool(
+                        name="create_multiple_choice",
+                        arguments={
+                            "title": "Review still incomplete",
+                            "description": "Some specialist sections are still unavailable. Retry them again or finish with the available data.",
+                            "options": [
+                                {"value": "retry_missing", "label": "Retry unavailable sections"},
+                                {"value": "finish_available", "label": "Finish with available data"},
+                            ],
+                            "multiple": False,
+                            "allow_input": False,
+                        },
+                        ctx=tool_ctx,
+                    )
+                except Exception:
+                    recovery_interaction = None
+                if isinstance(recovery_interaction, dict):
+                    recovery_interaction = _with_interaction_metadata(
+                        recovery_interaction,
+                        workflow="host_orchestration",
+                        workflow_stage="partial_review",
+                        original_request=original_request,
+                        plan=plan,
+                        completed_agents=[name for name in plan if name not in failed_agents],
+                        remaining_agents=failed_agents,
+                        partial_report=response_payload,
+                    )
+                    if isinstance(saved_workflow_state, dict):
+                        saved_workflow_state["pending_interaction"] = recovery_interaction
+                        await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=saved_workflow_state)
+                    response_parts = [DataPart(data=response_payload), DataPart(data=recovery_interaction)]
+                    response_text = json.dumps(response_payload, ensure_ascii=False)
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(state=TaskState.input_required, message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id))
+                    await _maybe_update_memory(
+                        llm=llm,
+                        context_id=task.context_id,
+                        metadata=metadata,
+                        existing=mem,
+                        history=history if isinstance(history, list) else None,
+                        user_text=user_text_for_memory,
+                        assistant_text=response_text,
+                        response_parts=response_parts,
+                    )
+                    return
+            response_parts = [DataPart(data=response_payload)]
+            response_text = json.dumps(response_payload, ensure_ascii=False)
+            yield Artifact(name="result", parts=response_parts)
+            yield TaskStatus(state=TaskState.completed, message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id))
+            await _maybe_update_memory(
+                llm=llm,
+                context_id=task.context_id,
+                metadata=metadata,
+                existing=mem,
+                history=history if isinstance(history, list) else None,
+                user_text=user_text_for_memory,
+                assistant_text=response_text,
+                response_parts=response_parts,
+            )
+            return
+
         if (
             _canonical_host_domain_agent(agent_name) == "host"
             and interaction_response is None
@@ -21354,6 +22252,273 @@ def make_langgraph_chat_processor_from_env(
                 or _active_product_import_payload() is not None
                 or saved_workflow_name == "product_import"
             )
+
+            # Prefer the durable product-service workflow whenever the
+            # governed MCP tools are available.  The older A2A implementation
+            # kept its own conversational import state and called the direct
+            # catalog mutation tool, which meant it could bypass confirmation
+            # and was not available in the curated agent profile.
+            governed_product_import_available = all(
+                name in tool_names
+                for name in (
+                    "product.start_product_import_workflow",
+                    "product.continue_product_import_workflow",
+                    "product.confirm_product_import_workflow",
+                )
+            )
+
+            async def _governed_product_import_output(
+                *, workflow_id: str, response: dict[str, Any] | None = None
+            ) -> tuple[dict[str, Any] | None, str | None]:
+                try:
+                    if isinstance(response, dict) and str(response.get("confirmation_token") or "").strip():
+                        output = await tool_executor.call_tool(
+                            name="product.confirm_product_import_workflow",
+                            arguments={
+                                "workflow_id": workflow_id,
+                                "confirmation_token": str(response.get("confirmation_token") or ""),
+                            },
+                            ctx=tool_ctx,
+                        )
+                    else:
+                        output = await tool_executor.call_tool(
+                            name="product.continue_product_import_workflow",
+                            arguments={"workflow_id": workflow_id, "response": response or {}},
+                            ctx=tool_ctx,
+                        )
+                except Exception as exc:
+                    return None, str(exc).strip() or "I couldn't continue the product import workflow right now."
+                if not isinstance(output, dict):
+                    return None, "The product import workflow returned an invalid response."
+                output_error_text = _tool_output_error_text(output)
+                if output_error_text:
+                    return None, output_error_text
+                return output, None
+
+            async def _governed_product_import_status(
+                *, workflow_id: str
+            ) -> tuple[dict[str, Any] | None, str | None]:
+                try:
+                    output = await tool_executor.call_tool(
+                        name="product.get_product_import_workflow_status",
+                        arguments={"workflow_id": workflow_id},
+                        ctx=tool_ctx,
+                    )
+                except Exception as exc:
+                    return None, str(exc).strip() or "I couldn't check the product import progress right now."
+                if not isinstance(output, dict):
+                    return None, "The product import status returned an invalid response."
+                output_error_text = _tool_output_error_text(output)
+                if output_error_text:
+                    return None, output_error_text
+                return output, None
+
+            async def _governed_product_import_interaction(
+                output: dict[str, Any],
+            ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+                raw_interaction = output.get("interaction")
+                interaction = dict(raw_interaction) if isinstance(raw_interaction, dict) else None
+                workflow_id = str(output.get("workflow_id") or (interaction or {}).get("workflow_id") or "").strip()
+                workflow_type = str(output.get("workflow_type") or (interaction or {}).get("workflow_type") or "product_import").strip()
+                status = str(output.get("status") or (interaction or {}).get("workflow_status") or "active").strip()
+                step = str(output.get("step") or (interaction or {}).get("workflow_step") or "").strip()
+                if interaction is None:
+                    terminal_type = "workflow_result" if status in {"succeeded", "completed"} else "workflow_failed"
+                    interaction = {
+                        "interaction_type": terminal_type,
+                        "title": "Product import complete" if terminal_type == "workflow_result" else "Product import failed",
+                        "description": str(output.get("message") or "The product import workflow has finished.").strip(),
+                    }
+                interaction = _with_interaction_metadata(
+                    interaction,
+                    workflow_id=workflow_id,
+                    workflow_type=workflow_type,
+                    workflow_status=status,
+                    workflow_step=step,
+                    workflow="product_import",
+                    workflow_stage=step or str(interaction.get("workflow_stage") or "workflow"),
+                    onboarding_scope="product_onboarding",
+                )
+                state = {
+                    "workflow": "product_import",
+                    "status": status,
+                    "stage": step or str(interaction.get("workflow_stage") or "workflow"),
+                    "scope": "product_onboarding",
+                    "mcp_workflow_id": workflow_id,
+                    "mcp_workflow_type": workflow_type,
+                    "pending_interaction": interaction,
+                }
+                return interaction, state
+
+            if (
+                governed_product_import_available
+                and product_import_context_active
+                and isinstance(saved_workflow_state, dict)
+                and str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                and interaction_response is not None
+            ):
+                mcp_workflow_id = str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                governed_output, failure_text = await _governed_product_import_output(
+                    workflow_id=mcp_workflow_id,
+                    response=interaction_response,
+                )
+                if governed_output is not None:
+                    interaction_output, workflow_state = await _governed_product_import_interaction(governed_output)
+                    output_status = str(governed_output.get("status") or "").strip().lower()
+                    if output_status in {"succeeded", "cancelled"}:
+                        await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+                    else:
+                        await _save_workflow_state(
+                            context_id=task.context_id,
+                            metadata=metadata,
+                            workflow_state=workflow_state,
+                        )
+                    response_text = json.dumps(interaction_output, ensure_ascii=False)
+                    response_parts = [DataPart(data=interaction_output)]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.input_required if output_status not in {"succeeded", "cancelled", "failed"} else (
+                            TaskState.failed if output_status == "failed" else TaskState.completed
+                        ),
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
+                response_text = failure_text or "I couldn't continue the product import workflow right now."
+                response_parts = [TextPart(text=response_text)]
+                yield Artifact(name="result", parts=response_parts)
+                yield TaskStatus(
+                    state=TaskState.failed,
+                    message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                )
+                return
+
+            pending_interaction_type = str(
+                (saved_workflow_state.get("pending_interaction") or {}).get("interaction_type")
+                if isinstance(saved_workflow_state, dict)
+                and isinstance(saved_workflow_state.get("pending_interaction"), dict)
+                else ""
+            ).strip().lower()
+            status_requested = bool(re.search(r"\b(status|progress|how far|where is|check on)\b", user_text_for_memory or "", re.IGNORECASE))
+            if (
+                governed_product_import_available
+                and "product.get_product_import_workflow_status" in tool_names
+                and product_import_context_active
+                and isinstance(saved_workflow_state, dict)
+                and str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                and interaction_response is None
+                and (status_requested or pending_interaction_type in {"workflow_queued", "workflow_cancellation_requested"})
+            ):
+                mcp_workflow_id = str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                governed_output, failure_text = await _governed_product_import_status(workflow_id=mcp_workflow_id)
+                if governed_output is not None:
+                    interaction_output, workflow_state = await _governed_product_import_interaction(governed_output)
+                    output_status = str(governed_output.get("status") or "").strip().lower()
+                    if output_status in {"succeeded", "cancelled"}:
+                        await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+                    else:
+                        await _save_workflow_state(
+                            context_id=task.context_id,
+                            metadata=metadata,
+                            workflow_state=workflow_state,
+                        )
+                    response_parts = [DataPart(data=interaction_output)]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.input_required if output_status not in {"succeeded", "cancelled", "failed"} else (
+                            TaskState.failed if output_status == "failed" else TaskState.completed
+                        ),
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
+                response_parts = [TextPart(text=failure_text or "I couldn't check the product import progress right now.")]
+                yield Artifact(name="result", parts=response_parts)
+                yield TaskStatus(
+                    state=TaskState.failed,
+                    message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                )
+                return
+
+            if (
+                governed_product_import_available
+                and "product.retry_product_import_workflow" in tool_names
+                and product_import_context_active
+                and isinstance(saved_workflow_state, dict)
+                and str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                and interaction_response is None
+                and re.search(r"\bretry\b.*\bworkflow\b", user_text_for_memory or "", re.IGNORECASE | re.DOTALL)
+            ):
+                mcp_workflow_id = str(saved_workflow_state.get("mcp_workflow_id") or "").strip()
+                try:
+                    retry_output = await tool_executor.call_tool(
+                        name="product.retry_product_import_workflow",
+                        arguments={"workflow_id": mcp_workflow_id},
+                        ctx=tool_ctx,
+                    )
+                except Exception as exc:
+                    retry_output = {"isError": True, "error": str(exc)}
+                retry_error_text = _tool_output_error_text(retry_output)
+                if retry_error_text or not isinstance(retry_output, dict):
+                    response_parts = [TextPart(text=retry_error_text or "I couldn't retry the product import workflow right now.")]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.failed,
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
+                interaction_output, workflow_state = await _governed_product_import_interaction(retry_output)
+                await _save_workflow_state(
+                    context_id=task.context_id,
+                    metadata=metadata,
+                    workflow_state=workflow_state,
+                )
+                response_text = json.dumps(interaction_output, ensure_ascii=False)
+                response_parts = [DataPart(data=interaction_output)]
+                yield Artifact(name="result", parts=response_parts)
+                yield TaskStatus(
+                    state=TaskState.input_required,
+                    message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                )
+                return
+
+            if (
+                governed_product_import_available
+                and product_import_context_active
+                and interaction_response is None
+                and explicit_product_import_request
+                and not isinstance(saved_workflow_state, dict)
+            ):
+                try:
+                    start_output = await tool_executor.call_tool(
+                        name="product.start_product_import_workflow",
+                        arguments={},
+                        ctx=tool_ctx,
+                    )
+                except Exception as exc:
+                    start_output = {"isError": True, "error": str(exc)}
+                start_error_text = _tool_output_error_text(start_output)
+                if start_error_text:
+                    response_parts = [TextPart(text=start_error_text)]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.failed,
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
+                if isinstance(start_output, dict):
+                    interaction_output, workflow_state = await _governed_product_import_interaction(start_output)
+                    await _save_workflow_state(
+                        context_id=task.context_id,
+                        metadata=metadata,
+                        workflow_state=workflow_state,
+                    )
+                    response_text = json.dumps(interaction_output, ensure_ascii=False)
+                    response_parts = [DataPart(data=interaction_output)]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.input_required,
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
             legacy_product_import_stage_active = (
                 saved_workflow_name == "product_import"
                 and saved_workflow_stage in {"resume_prompt", "scope_picker", "wizard", "review", "retry"}
@@ -22767,12 +23932,305 @@ def make_langgraph_chat_processor_from_env(
             elif isinstance(last_interaction_payload, dict):
                 interaction_payload_matches = (
                     str(last_interaction_payload.get("workflow") or "").strip().lower() == f"{agent_name}_mutation"
-                    and str(last_interaction_payload.get("workflow_stage") or "").strip().lower() == "form"
+                    and (
+                        str(last_interaction_payload.get("workflow_stage") or "").strip().lower() == "form"
+                        or bool(str(last_interaction_payload.get("mcp_workflow_id") or "").strip())
+                    )
                 )
 
             if interaction_response is not None and interaction_payload_matches:
                 action = str(last_interaction_payload.get("mutation_action") or "").strip()
                 form_data = _inventory_setup_form_response_data(interaction_response)
+
+                remote_workflow_id = str(last_interaction_payload.get("mcp_workflow_id") or "").strip()
+                remote_confirmation_token = str(interaction_response.get("confirmation_token") or "").strip()
+                if (
+                    remote_workflow_id
+                    and agent_name in {"inventory_fulfillment", "inventory_procurement", "pos_admin"}
+                    and remote_confirmation_token
+                    and tool_executor is not None
+                ):
+                    confirm_tool = str(last_interaction_payload.get("mcp_confirm_tool") or "").strip()
+                    approved = interaction_response.get("approved") is not False
+                    cancel_tool = "pos.cancel_pos_workflow" if agent_name == "pos_admin" else "inventory.cancel_inventory_workflow"
+                    remote_tool = confirm_tool if approved else cancel_tool
+                    remote_arguments = (
+                        {
+                            "workflow_id": remote_workflow_id,
+                            "confirmation_token": remote_confirmation_token,
+                        }
+                        if approved
+                        else {"workflow_id": remote_workflow_id, "reason": "User cancelled"}
+                    )
+                    if remote_tool in tool_names:
+                        try:
+                            remote_output = await tool_executor.call_tool(
+                                name=remote_tool,
+                                arguments=remote_arguments,
+                                ctx=tool_ctx,
+                            )
+                        except Exception as exc:
+                            remote_output = {"isError": True, "error": str(exc)}
+                        remote_error = _tool_output_error_text(remote_output)
+                        if remote_error or not isinstance(remote_output, dict):
+                            response_parts = [TextPart(text=remote_error or "The inventory workflow could not be completed.")]
+                            yield Artifact(name="result", parts=response_parts)
+                            yield TaskStatus(
+                                state=TaskState.failed,
+                                message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                            )
+                            return
+                        remote_interaction = remote_output.get("interaction")
+                        if isinstance(remote_interaction, dict):
+                            remote_interaction = _with_interaction_metadata(
+                                remote_interaction,
+                                workflow=f"{agent_name}_mutation",
+                                workflow_stage=str(remote_output.get("step") or "succeeded").strip(),
+                                mutation_action=action,
+                                mcp_workflow_id=str(remote_output.get("workflow_id") or remote_workflow_id).strip(),
+                                mcp_workflow_type=str(remote_output.get("workflow_type") or last_interaction_payload.get("mcp_workflow_type") or "").strip(),
+                                workflow_id=str(remote_output.get("workflow_id") or remote_workflow_id).strip(),
+                                workflow_type=str(remote_output.get("workflow_type") or last_interaction_payload.get("mcp_workflow_type") or "").strip(),
+                                workflow_status=str(remote_output.get("status") or "").strip(),
+                                workflow_step=str(remote_output.get("step") or "").strip(),
+                            )
+                            response_parts = [DataPart(data=remote_interaction)]
+                        else:
+                            response_parts = [DataPart(data=remote_output)]
+                        remote_status = str(remote_output.get("status") or "").strip().lower()
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.input_required if remote_status not in {"succeeded", "cancelled", "failed"} else (
+                                TaskState.failed if remote_status == "failed" else TaskState.completed
+                            ),
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        return
+
+                # Product-admin forms are legacy presentation only; when the
+                # durable product workflows are exposed, turn the submitted
+                # form into a server-owned draft and return its confirmation
+                # interaction instead of calling a direct mutation.
+                governed_product_action = None
+                governed_product_start_tool = None
+                governed_product_confirm_tool = None
+                governed_product_arguments: dict[str, Any] = {}
+                if agent_name == "product_catalog_admin" and action == "create_product":
+                    governed_product_action = action
+                    governed_product_start_tool = "product.start_product_creation_workflow"
+                    governed_product_confirm_tool = "product.confirm_product_creation_workflow"
+                    governed_product_arguments = {
+                        "draft": {
+                            key: value
+                            for key, value in form_data.items()
+                            if key != "product_id" and value not in (None, "", [], {})
+                        }
+                    }
+                elif agent_name == "product_catalog_admin" and action == "update_product":
+                    product_id = str(form_data.get("product_id") or "").strip()
+                    governed_product_action = action
+                    governed_product_start_tool = "product.start_product_improvement_workflow"
+                    governed_product_confirm_tool = "product.confirm_product_improvement_workflow"
+                    governed_product_arguments = {
+                        "product_id": product_id,
+                        "changes": {
+                            key: value
+                            for key, value in form_data.items()
+                            if key != "product_id" and value not in (None, "", [], {})
+                        },
+                    }
+                elif agent_name == "product_pricing" and action == "create_pricing_strategy":
+                    governed_product_action = action
+                    governed_product_start_tool = "product.start_pricing_strategy_workflow"
+                    governed_product_confirm_tool = "product.confirm_pricing_strategy_workflow"
+                    governed_product_arguments = {
+                        "draft": {key: value for key, value in form_data.items() if value not in (None, "", [], {})}
+                    }
+                elif agent_name == "product_pricing" and action == "create_pricing_rule":
+                    governed_product_action = action
+                    governed_product_start_tool = "product.start_pricing_rule_workflow"
+                    governed_product_confirm_tool = "product.confirm_pricing_rule_workflow"
+                    governed_product_arguments = {
+                        "draft": {key: value for key, value in form_data.items() if value not in (None, "", [], {})}
+                    }
+                governed_mutation_workflow = (
+                    "product_catalog_admin_mutation" if agent_name == "product_catalog_admin" else "product_pricing_mutation"
+                )
+                if (
+                    governed_product_action
+                    and governed_product_start_tool in tool_names
+                    and governed_product_confirm_tool in tool_names
+                    and not str(last_interaction_payload.get("mcp_workflow_id") or "").strip()
+                ):
+                    try:
+                        governed_output = await tool_executor.call_tool(
+                            name=governed_product_start_tool,
+                            arguments=governed_product_arguments,
+                            ctx=tool_ctx,
+                        )
+                    except Exception as exc:
+                        governed_output = {"isError": True, "error": str(exc)}
+                    governed_error = _tool_output_error_text(governed_output)
+                    if governed_error or not isinstance(governed_output, dict):
+                        response_parts = [TextPart(text=governed_error or "I couldn't prepare the product workflow.")]
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.failed,
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        return
+                    governed_interaction = governed_output.get("interaction")
+                    if not isinstance(governed_interaction, dict):
+                        response_parts = [TextPart(text="The product workflow returned an invalid confirmation response.")]
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.failed,
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        return
+                    governed_interaction = _with_interaction_metadata(
+                        governed_interaction,
+                        workflow=governed_mutation_workflow,
+                        workflow_stage="awaiting_confirmation",
+                        mutation_action=governed_product_action,
+                        mcp_workflow_id=str(governed_output.get("workflow_id") or "").strip(),
+                        mcp_workflow_type=str(governed_output.get("workflow_type") or "").strip(),
+                        workflow_id=str(governed_output.get("workflow_id") or "").strip(),
+                        workflow_type=str(governed_output.get("workflow_type") or "").strip(),
+                        workflow_status=str(governed_output.get("status") or "active").strip(),
+                        workflow_step=str(governed_output.get("step") or "awaiting_confirmation").strip(),
+                    )
+                    response_text = json.dumps(governed_interaction, ensure_ascii=False)
+                    response_parts = [DataPart(data=governed_interaction)]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.input_required,
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
+
+                if (
+                    agent_name in {"product_catalog_admin", "product_pricing"}
+                    and str(last_interaction_payload.get("mcp_workflow_id") or "").strip()
+                    and str(interaction_response.get("confirmation_token") or "").strip()
+                ):
+                    confirm_tool = str(last_interaction_payload.get("mcp_confirm_tool") or "").strip()
+                    if not confirm_tool:
+                        workflow_type = str(last_interaction_payload.get("mcp_workflow_type") or "").strip()
+                        confirm_tool = {
+                            "product_creation": "product.confirm_product_creation_workflow",
+                            "product_improvement": "product.confirm_product_improvement_workflow",
+                            "pricing_strategy_creation": "product.confirm_pricing_strategy_workflow",
+                            "pricing_rule_creation": "product.confirm_pricing_rule_workflow",
+                        }.get(workflow_type, "")
+                    if confirm_tool in tool_names:
+                        try:
+                            governed_output = await tool_executor.call_tool(
+                                name=confirm_tool,
+                                arguments={
+                                    "workflow_id": str(last_interaction_payload.get("mcp_workflow_id") or "").strip(),
+                                    "confirmation_token": str(interaction_response.get("confirmation_token") or ""),
+                                },
+                                ctx=tool_ctx,
+                            )
+                        except Exception as exc:
+                            governed_output = {"isError": True, "error": str(exc)}
+                        governed_error = _tool_output_error_text(governed_output)
+                        if governed_error or not isinstance(governed_output, dict):
+                            response_parts = [TextPart(text=governed_error or "The product workflow could not be completed.")]
+                            yield Artifact(name="result", parts=response_parts)
+                            yield TaskStatus(
+                                state=TaskState.failed,
+                                message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                            )
+                            return
+                        governed_interaction = governed_output.get("interaction")
+                        if isinstance(governed_interaction, dict):
+                            governed_interaction = _with_interaction_metadata(
+                                governed_interaction,
+                                workflow=governed_mutation_workflow,
+                                workflow_stage=str(governed_output.get("step") or "succeeded").strip(),
+                                mutation_action=action,
+                                workflow_id=str(governed_output.get("workflow_id") or last_interaction_payload.get("mcp_workflow_id") or "").strip(),
+                                workflow_type=str(governed_output.get("workflow_type") or last_interaction_payload.get("mcp_workflow_type") or "").strip(),
+                                workflow_status=str(governed_output.get("status") or "").strip(),
+                                workflow_step=str(governed_output.get("step") or "").strip(),
+                            )
+                            response_parts = [DataPart(data=governed_interaction)]
+                        else:
+                            response_parts = [DataPart(data=governed_output)]
+                        response_text = json.dumps(response_parts[0].data, ensure_ascii=False)
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.failed if str(governed_output.get("status") or "").strip() == "failed" else TaskState.completed,
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        return
+
+                governed_inventory_request = None
+                if agent_name in {"inventory_fulfillment", "inventory_procurement"}:
+                    governed_inventory_request = _governed_inventory_workflow_request(
+                        action=action,
+                        form_data=form_data,
+                        tool_names=tool_names,
+                    )
+                governed_pos_request = None
+                if agent_name == "pos_admin":
+                    governed_pos_request = _governed_pos_workflow_request(
+                        action=action,
+                        form_data=form_data,
+                        tool_names=tool_names,
+                    )
+                governed_remote_request = governed_inventory_request or governed_pos_request
+                if governed_remote_request and not str(last_interaction_payload.get("mcp_workflow_id") or "").strip():
+                    start_tool, confirm_tool, start_arguments = governed_remote_request
+                    try:
+                        remote_output = await tool_executor.call_tool(
+                            name=start_tool,
+                            arguments=start_arguments,
+                            ctx=tool_ctx,
+                        )
+                    except Exception as exc:
+                        remote_output = {"isError": True, "error": str(exc)}
+                    remote_error = _tool_output_error_text(remote_output)
+                    if remote_error or not isinstance(remote_output, dict):
+                        response_parts = [TextPart(text=remote_error or "I couldn't prepare the governed workflow.")]
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.failed,
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        return
+                    remote_interaction = remote_output.get("interaction")
+                    if not isinstance(remote_interaction, dict):
+                        response_parts = [TextPart(text="The governed workflow returned an invalid confirmation response.")]
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.failed,
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        return
+                    remote_interaction = _with_interaction_metadata(
+                        remote_interaction,
+                        workflow=f"{agent_name}_mutation",
+                        workflow_stage="awaiting_confirmation",
+                        mutation_action=action,
+                        mcp_workflow_id=str(remote_output.get("workflow_id") or "").strip(),
+                        mcp_workflow_type=str(remote_output.get("workflow_type") or "").strip(),
+                        mcp_confirm_tool=confirm_tool,
+                        workflow_id=str(remote_output.get("workflow_id") or "").strip(),
+                        workflow_type=str(remote_output.get("workflow_type") or "").strip(),
+                        workflow_status=str(remote_output.get("status") or "active").strip(),
+                        workflow_step=str(remote_output.get("step") or "awaiting_confirmation").strip(),
+                    )
+                    response_parts = [DataPart(data=remote_interaction)]
+                    yield Artifact(name="result", parts=response_parts)
+                    yield TaskStatus(
+                        state=TaskState.input_required,
+                        message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                    )
+                    return
+
                 if agent_name == "inventory_setup":
                     tool_name, arguments, missing_required = _inventory_setup_execute_action(
                         action=action,
@@ -23840,6 +25298,201 @@ def make_langgraph_chat_processor_from_env(
                 )
                 return
 
+            if (
+                selected_agent is None
+                and broad_business_review
+                and orchestration_plan
+                and tool_executor is not None
+                and "delegate_to_agent" in tool_names
+            ):
+                labels = ", ".join(_friendly_agent_label(name) for name in orchestration_plan)
+                yield TaskStatus(
+                    state=TaskState.working,
+                    message=Message(
+                        role=Role.agent,
+                        parts=[TextPart(text=f"Running the business review across {labels} in parallel.")],
+                        context_id=task.context_id,
+                    ),
+                )
+                parallel_results = await _parallel_business_review_delegations(
+                    original_request=user_text_for_memory,
+                    orchestration_plan=orchestration_plan,
+                    tool_executor=tool_executor,
+                    tool_ctx=tool_ctx,
+                )
+                completed_sections: list[dict[str, Any]] = []
+                failed_agents: list[str] = []
+                for result in parallel_results:
+                    agent_name_for_result = str(result.get("agent_name") or "").strip()
+                    delegated_response = result.get("response")
+                    if isinstance(delegated_response, dict):
+                        yield Artifact(
+                            name="delegation",
+                            parts=[DataPart(data={
+                                "selectedAgent": delegated_response["delegated_agent"],
+                                "delegatedTaskId": delegated_response["delegated_task_id"],
+                                "finalState": delegated_response["delegated_final_state"].value,
+                                "statusUpdates": delegated_response["status_updates"],
+                                "parallel": True,
+                            })],
+                        )
+                        for artifact_name, payload in delegated_response["child_artifacts"].items():
+                            if not isinstance(artifact_name, str) or not artifact_name.strip():
+                                continue
+                            parts = _ka2a_parts_from_model_content(payload)
+                            if parts:
+                                yield Artifact(name=f"{delegated_response['delegated_agent']}.{artifact_name}", parts=parts)
+                        response_payload = (
+                            _insight_response_from_parts(delegated_response["response_parts"])
+                            or _insight_response_from_artifacts(delegated_response["child_artifacts"])
+                        )
+                        if delegated_response["delegated_final_state"] == TaskState.completed:
+                            reflected_section, retryable = _reflect_business_review_section({
+                                "agent_name": delegated_response["delegated_agent"],
+                                "text": delegated_response["response_text"],
+                                "payload": response_payload,
+                            })
+                            completed_sections.append(reflected_section)
+                            if retryable:
+                                failed_agents.append(agent_name_for_result)
+                        else:
+                            failed_agents.append(agent_name_for_result)
+                            completed_sections.append({
+                                "agent_name": agent_name_for_result,
+                                "text": delegated_response["response_text"],
+                                "payload": {
+                                    "kind": "insight_response",
+                                    "summary": "This review section did not complete.",
+                                    "review_coverage": {"status": "unavailable", "sources_attempted": 1, "sources_available": 0},
+                                    "warnings": ["The specialist did not complete its review."],
+                                },
+                            })
+                    else:
+                        failed_agents.append(agent_name_for_result)
+                        error_text = str(result.get("error") or "The specialist was unavailable.").strip()
+                        completed_sections.append({
+                            "agent_name": agent_name_for_result,
+                            "text": error_text,
+                            "payload": {
+                                "kind": "insight_response",
+                                "summary": "This review section was unavailable.",
+                                "review_coverage": {"status": "unavailable", "sources_attempted": 1, "sources_available": 0},
+                                "warnings": [error_text[:320]],
+                            },
+                        })
+                response_payload = _host_orchestration_compose_final_payload(user_text_for_memory, completed_sections)
+                completed_agents = [
+                    str(section.get("agent_name") or "").strip()
+                    for section in completed_sections
+                    if str(section.get("agent_name") or "").strip() not in failed_agents
+                ]
+                attempt_history = _host_orchestration_attempt_history(
+                    None,
+                    plan=[str(name).strip() for name in orchestration_plan if str(name).strip()],
+                    completed_agents=completed_agents,
+                    failed_agents=failed_agents,
+                )
+                if failed_agents:
+                    response_payload["recovery"] = {
+                        "available": True,
+                        "workflow": "host_orchestration",
+                        "stage": "partial_review",
+                        "retryable_agents": failed_agents,
+                        "attempt": attempt_history[-1]["attempt"],
+                        "attempt_history": attempt_history,
+                        "message": "Some review sections are unavailable. Retry only those sections to refresh the report.",
+                    }
+                    await _save_workflow_state(
+                        context_id=task.context_id,
+                        metadata=metadata,
+                        workflow_state={
+                            "workflow": "host_orchestration",
+                            "status": "partial",
+                            "stage": "partial_review",
+                            "original_request": user_text_for_memory,
+                            "plan": orchestration_plan,
+                            "completed_agents": completed_agents,
+                            "remaining_agents": failed_agents,
+                            "completed_sections": completed_sections,
+                            "partial_report": response_payload,
+                            "attempt_history": attempt_history,
+                        "plan_revision": 0,
+                        "replan_history": [],
+                        },
+                    )
+                    saved_workflow_state = await _load_workflow_state(context_id=task.context_id, metadata=metadata)
+                else:
+                    await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=None)
+                    saved_workflow_state = None
+                if failed_agents and "create_multiple_choice" in tool_names:
+                    try:
+                        recovery_interaction = await tool_executor.call_tool(
+                            name="create_multiple_choice",
+                            arguments={
+                                "title": "Incomplete business review",
+                                "description": "Some review sections were unavailable. Retry only those sections or finish with the available data.",
+                                "options": [
+                                    {"value": "retry_missing", "label": "Retry unavailable sections"},
+                                    {"value": "finish_available", "label": "Finish with available data"},
+                                ],
+                                "multiple": False,
+                                "allow_input": False,
+                            },
+                            ctx=tool_ctx,
+                        )
+                    except Exception:
+                        recovery_interaction = None
+                    if isinstance(recovery_interaction, dict):
+                        recovery_interaction = _with_interaction_metadata(
+                            recovery_interaction,
+                            workflow="host_orchestration",
+                            workflow_stage="partial_review",
+                            original_request=user_text_for_memory,
+                            plan=orchestration_plan,
+                            completed_agents=[name for name in orchestration_plan if name not in failed_agents],
+                            remaining_agents=failed_agents,
+                            partial_report=response_payload,
+                        )
+                        if isinstance(saved_workflow_state, dict):
+                            saved_workflow_state["pending_interaction"] = recovery_interaction
+                            await _save_workflow_state(context_id=task.context_id, metadata=metadata, workflow_state=saved_workflow_state)
+                        response_parts = [DataPart(data=response_payload), DataPart(data=recovery_interaction)]
+                        response_text = json.dumps(response_payload, ensure_ascii=False)
+                        yield Artifact(name="result", parts=response_parts)
+                        yield TaskStatus(
+                            state=TaskState.input_required,
+                            message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                        )
+                        await _maybe_update_memory(
+                            llm=llm,
+                            context_id=task.context_id,
+                            metadata=metadata,
+                            existing=mem,
+                            history=history if isinstance(history, list) else None,
+                            user_text=user_text_for_memory,
+                            assistant_text=response_text,
+                            response_parts=response_parts,
+                        )
+                        return
+                response_text = json.dumps(response_payload, ensure_ascii=False)
+                response_parts = [DataPart(data=response_payload)]
+                yield Artifact(name="result", parts=response_parts)
+                yield TaskStatus(
+                    state=TaskState.completed,
+                    message=Message(role=Role.agent, parts=response_parts, context_id=task.context_id),
+                )
+                await _maybe_update_memory(
+                    llm=llm,
+                    context_id=task.context_id,
+                    metadata=metadata,
+                    existing=mem,
+                    history=history if isinstance(history, list) else None,
+                    user_text=user_text_for_memory,
+                    assistant_text=response_text,
+                    response_parts=response_parts,
+                )
+                return
+
             if selected_agent is None:
                 baseline_selected_agent = (
                     orchestration_plan[0]
@@ -24669,6 +26322,57 @@ def make_langgraph_chat_processor_from_env(
             assistant_text=response_text,
             response_parts=response_parts,
         )
+
+    async def _proc(
+        task: Task,
+        message: Message,
+        configuration: TaskConfiguration | None,
+        metadata: dict[str, Any] | None,
+    ) -> AsyncIterator[TaskEvent]:
+        started = time.monotonic()
+        terminal_state: str | None = None
+        emit_execution_trace(
+            event="turn_started",
+            agent=agent_name,
+            task_id=task.id,
+            context_id=task.context_id,
+            metadata=metadata,
+            fields={"message_parts": len(message.parts or [])},
+        )
+        try:
+            async for event in _proc_inner(task, message, configuration, metadata):
+                if isinstance(event, TaskStatus) and event.state in {
+                    TaskState.completed,
+                    TaskState.input_required,
+                    TaskState.failed,
+                }:
+                    terminal_state = event.state.value
+                yield event
+        except Exception as exc:
+            emit_execution_trace(
+                event="turn_finished",
+                agent=agent_name,
+                task_id=task.id,
+                context_id=task.context_id,
+                metadata=metadata,
+                outcome="error",
+                fields={
+                    "latency_ms": round((time.monotonic() - started) * 1000, 3),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise
+        finally:
+            if terminal_state is not None:
+                emit_execution_trace(
+                    event="turn_finished",
+                    agent=agent_name,
+                    task_id=task.id,
+                    context_id=task.context_id,
+                    metadata=metadata,
+                    outcome=terminal_state,
+                    fields={"latency_ms": round((time.monotonic() - started) * 1000, 3)},
+                )
 
     async def _decisioning_observed_proc(
         task: Task,

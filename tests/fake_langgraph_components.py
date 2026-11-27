@@ -1852,6 +1852,190 @@ class FakeToolExecutorWithGlobalImportFailure(FakeToolExecutor):
         }
 
 
+class FakeToolExecutorWithGovernedProductImport(FakeToolExecutor):
+    """Expose only the durable product-import path for A2A contract tests."""
+
+    def _tool_specs(self) -> list[ToolSpec]:
+        return super()._tool_specs() + [
+            ToolSpec(name="product.start_product_import_workflow", description="Start governed product import."),
+            ToolSpec(name="product.continue_product_import_workflow", description="Continue governed product import."),
+            ToolSpec(name="product.confirm_product_import_workflow", description="Confirm governed product import."),
+            ToolSpec(name="product.get_product_import_workflow_status", description="Check governed product import status."),
+            ToolSpec(name="product.cancel_product_import_workflow", description="Cancel governed product import."),
+            ToolSpec(name="product.retry_product_import_workflow", description="Retry governed product import."),
+        ]
+
+    async def call_tool(self, *, name: str, arguments: dict[str, Any], ctx: ToolContext) -> Any:
+        if name == "product.start_product_import_workflow":
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            return {
+                "workflow_id": "wf-governed-import-1",
+                "workflow_type": "product_import",
+                "status": "active",
+                "step": "choose_source",
+                "interaction": {
+                    "interaction_type": "multiple_choice",
+                    "title": "How should we find products?",
+                    "options": [
+                        {"value": "category", "label": "By category"},
+                        {"value": "brand", "label": "By brand"},
+                    ],
+                },
+            }
+        if name == "product.continue_product_import_workflow":
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            response = arguments.get("response") if isinstance(arguments.get("response"), dict) else {}
+            selected = str(response.get("selected") or response.get("value") or "").strip().lower()
+            return {
+                "workflow_id": "wf-governed-import-1",
+                "workflow_type": "product_import",
+                "status": "active",
+                "step": "choose_filters",
+                "interaction": {
+                    "interaction_type": "searchable_selection",
+                    "title": "Choose Brands" if selected == "brand" else "Choose Categories",
+                    "items": [{"id": "Acme", "name": "Acme"}],
+                    "multiple": True,
+                },
+            }
+        if name == "product.confirm_product_import_workflow":
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            return {
+                "workflow_id": "wf-governed-import-1",
+                "workflow_type": "product_import",
+                "status": "succeeded",
+                "step": "succeeded",
+                "interaction": {
+                    "interaction_type": "workflow_result",
+                    "title": "Products imported",
+                    "count": 1,
+                },
+            }
+        if name == "product.get_product_import_workflow_status":
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            return {
+                "workflow_id": "wf-governed-import-1",
+                "workflow_type": "product_import",
+                "status": "active",
+                "step": "queued",
+                "interaction": {
+                    "interaction_type": "workflow_queued",
+                    "title": "Product import queued",
+                    "progress": {"phase": "queued", "completed": 0, "total": 1, "percent": 0},
+                },
+            }
+        if name == "product.cancel_product_import_workflow":
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            return {
+                "workflow_id": "wf-governed-import-1",
+                "workflow_type": "product_import",
+                "status": "cancelled",
+                "step": "cancelled",
+                "interaction": {
+                    "interaction_type": "workflow_cancelled",
+                    "title": "Product import cancelled",
+                    "mutation_applied": False,
+                },
+            }
+        if name == "product.retry_product_import_workflow":
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            return {
+                "workflow_id": "wf-governed-import-1",
+                "workflow_type": "product_import",
+                "status": "active",
+                "step": "awaiting_confirmation",
+                "interaction": {
+                    "interaction_type": "confirmation_request",
+                    "title": "Retry product import",
+                    "confirmation_token": "retry-token-1",
+                },
+            }
+        return await super().call_tool(name=name, arguments=arguments, ctx=ctx)
+
+
+class FakeToolExecutorWithGovernedProductAdmin(FakeToolExecutor):
+    """Expose governed create/improve tools alongside the legacy admin form."""
+
+    def _tool_specs(self) -> list[ToolSpec]:
+        return super()._tool_specs() + [
+            ToolSpec(name="product.start_product_creation_workflow", description="Start governed product creation."),
+            ToolSpec(name="product.confirm_product_creation_workflow", description="Confirm governed product creation."),
+            ToolSpec(name="product.start_product_improvement_workflow", description="Start governed product improvement."),
+            ToolSpec(name="product.confirm_product_improvement_workflow", description="Confirm governed product improvement."),
+            ToolSpec(name="product.start_pricing_strategy_workflow", description="Start governed pricing strategy creation."),
+            ToolSpec(name="product.confirm_pricing_strategy_workflow", description="Confirm governed pricing strategy creation."),
+            ToolSpec(name="product.start_pricing_rule_workflow", description="Start governed pricing rule creation."),
+            ToolSpec(name="product.confirm_pricing_rule_workflow", description="Confirm governed pricing rule creation."),
+        ]
+
+    async def call_tool(self, *, name: str, arguments: dict[str, Any], ctx: ToolContext) -> Any:
+        if name in {
+            "product.start_product_creation_workflow",
+            "product.start_product_improvement_workflow",
+            "product.start_pricing_strategy_workflow",
+            "product.start_pricing_rule_workflow",
+        }:
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            workflow_type = {
+                "product.start_product_creation_workflow": "product_creation",
+                "product.start_product_improvement_workflow": "product_improvement",
+                "product.start_pricing_strategy_workflow": "pricing_strategy_creation",
+                "product.start_pricing_rule_workflow": "pricing_rule_creation",
+            }[name]
+            confirm_name = {
+                "product_creation": "product.confirm_product_creation_workflow",
+                "product_improvement": "product.confirm_product_improvement_workflow",
+                "pricing_strategy_creation": "product.confirm_pricing_strategy_workflow",
+                "pricing_rule_creation": "product.confirm_pricing_rule_workflow",
+            }[workflow_type]
+            return {
+                "workflow_id": "wf-governed-product-admin-1",
+                "workflow_type": workflow_type,
+                "status": "active",
+                "step": "awaiting_confirmation",
+                "interaction": {
+                    "interaction_type": "confirmation_request",
+                    "title": {
+                        "product_creation": "Confirm product creation",
+                        "product_improvement": "Confirm product improvement",
+                        "pricing_strategy_creation": "Confirm pricing strategy creation",
+                        "pricing_rule_creation": "Confirm pricing rule creation",
+                    }[workflow_type],
+                    "confirmation_token": "product-admin-token-1",
+                    "mcp_confirm_tool": confirm_name,
+                },
+            }
+        if name in {
+            "product.confirm_product_creation_workflow",
+            "product.confirm_product_improvement_workflow",
+            "product.confirm_pricing_strategy_workflow",
+            "product.confirm_pricing_rule_workflow",
+        }:
+            FAKE_TOOL_CALLS.append((name, dict(arguments)))
+            workflow_type = {
+                "product.confirm_product_creation_workflow": "product_creation",
+                "product.confirm_product_improvement_workflow": "product_improvement",
+                "product.confirm_pricing_strategy_workflow": "pricing_strategy_creation",
+                "product.confirm_pricing_rule_workflow": "pricing_rule_creation",
+            }[name]
+            return {
+                "workflow_id": "wf-governed-product-admin-1",
+                "workflow_type": workflow_type,
+                "status": "succeeded",
+                "step": "succeeded",
+                "interaction": {
+                    "interaction_type": "workflow_result",
+                    "title": {
+                        "product_creation": "Product created",
+                        "product_improvement": "Product improved",
+                        "pricing_strategy_creation": "Pricing strategy created",
+                        "pricing_rule_creation": "Pricing rule created",
+                    }[workflow_type],
+                },
+            }
+        return await super().call_tool(name=name, arguments=arguments, ctx=ctx)
+
+
 class FakeToolExecutorWithPosAnalytics(FakeToolExecutor):
     """Provide one realistic read model for deterministic host analytics tests."""
 
@@ -1955,6 +2139,14 @@ def build_fake_tool_executor_with_category_failures(*, agent_name: str | None = 
 
 def build_fake_tool_executor_with_global_import_failure(*, agent_name: str | None = None) -> ToolExecutor:
     return FakeToolExecutorWithGlobalImportFailure(agent_name=agent_name)
+
+
+def build_fake_tool_executor_with_governed_product_import(*, agent_name: str | None = None) -> ToolExecutor:
+    return FakeToolExecutorWithGovernedProductImport(agent_name=agent_name)
+
+
+def build_fake_tool_executor_with_governed_product_admin(*, agent_name: str | None = None) -> ToolExecutor:
+    return FakeToolExecutorWithGovernedProductAdmin(agent_name=agent_name)
 
 
 def build_fake_tool_executor_with_pos_analytics(*, agent_name: str | None = None) -> ToolExecutor:
